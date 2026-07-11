@@ -11,6 +11,10 @@ from app.api.deps import get_current_active_user
 from app.services.market_data import MarketDataService, get_active_provider
 from app.services.market_data_providers import INDIAN_STOCK_PROFILES
 from app.schemas.schemas import StockDetails
+from app.models.models import InstrumentMaster
+from app.core.database import get_db
+from sqlalchemy.orm import Session
+
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/stocks", tags=["stocks"])
@@ -132,36 +136,60 @@ def get_all_stocks(
     sort_order: Optional[str] = Query("asc"), # asc, desc
     page: int = Query(1, ge=1),
     limit: int = Query(12, ge=1, le=100),
+    db: Session = Depends(get_db),
     current_user = Depends(get_current_active_user)
 ):
     """Fetch all available Indian stocks with filtering, sorting and pagination."""
-    filtered_items = []
-    for sym, profile in INDIAN_STOCK_PROFILES.items():
-        if search:
-            search_clean = search.upper().strip()
-            if search_clean not in sym and search_clean not in profile["name"].upper():
+    query = db.query(InstrumentMaster).filter(InstrumentMaster.exchange.in_(["NSE", "BSE"]))
+    
+    # 1. Sector/Industry Filter Mapping (since InstrumentMaster has no sector/industry metadata)
+    if sector or industry:
+        matching_symbols = []
+        for sym, prof in INDIAN_STOCK_PROFILES.items():
+            if sector and prof.get("sector", "").lower() != sector.lower():
                 continue
-        if sector and profile["sector"].lower() != sector.lower():
-            continue
-        if industry and profile["industry"].lower() != industry.lower():
-            continue
-        filtered_items.append((sym, profile))
+            if industry and prof.get("industry", "").lower() != industry.lower():
+                continue
+            matching_symbols.append(sym)
+        query = query.filter(InstrumentMaster.tradingsymbol.in_(matching_symbols))
+    elif not search:
+        # Default to top/active stocks in our list if no search or sector filter is present
+        # This keeps the page fast and prevents rate limiting on thousands of instruments
+        query = query.filter(InstrumentMaster.tradingsymbol.in_(list(INDIAN_STOCK_PROFILES.keys())))
 
-    candidate_symbols = [sym for sym, _ in filtered_items]
-    if not candidate_symbols:
+    # 2. Search Filter
+    if search:
+        search_clean = search.upper().strip()
+        query = query.filter(
+            (InstrumentMaster.tradingsymbol.like(f"%{search_clean}%")) | 
+            (InstrumentMaster.name.like(f"%{search}%"))
+        )
+
+    # Fetch database matches
+    db_items = query.all()
+    if not db_items:
         return {"total": 0, "page": page, "limit": limit, "stocks": []}
 
+    candidate_symbols = list(set([item.tradingsymbol for item in db_items]))
+    
     # Fetch live prices (benefits from Redis/memory caching)
     live_data = MarketDataService.get_live_prices(candidate_symbols)
     live_map = {item["symbol"].upper(): item for item in live_data}
 
     combined_list = []
-    for sym, profile in filtered_items:
-        live = live_map.get(sym, {})
+    for item in db_items:
+        sym = item.tradingsymbol
+        live = live_map.get(sym.upper(), {})
         price = live.get("price", 0.0)
         pct = live.get("pct", 0.0)
         change = live.get("change", 0.0)
         volume = live.get("volume", 0)
+        
+        profile = INDIAN_STOCK_PROFILES.get(sym.upper(), {
+            "sector": "Other",
+            "industry": "Miscellaneous",
+            "mcap": 0
+        })
         market_cap = live.get("market_cap", profile.get("mcap", 0))
 
         if price_min is not None and price < price_min:
@@ -175,7 +203,7 @@ def get_all_stocks(
 
         combined_list.append({
             "symbol": sym,
-            "name": profile["name"],
+            "name": item.name or sym,
             "sector": profile["sector"],
             "industry": profile["industry"],
             "price": price,

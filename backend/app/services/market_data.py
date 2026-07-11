@@ -12,7 +12,7 @@ from app.services.cache_service import RedisCacheService
 logger = logging.getLogger(__name__)
 
 from app.services.market_data_providers import (
-    YahooFinanceProvider, FinancialDatasetsProvider, INDIAN_STOCK_PROFILES
+    YahooFinanceProvider, FinancialDatasetsProvider, KiteConnectProvider, INDIAN_STOCK_PROFILES
 )
 
 # Instantiate the providers
@@ -21,13 +21,20 @@ financialdatasets_instance = FinancialDatasetsProvider(
     api_key=settings.FINANCIAL_DATASETS_API_KEY,
     fallback=yahoo_instance
 )
+kiteconnect_instance = KiteConnectProvider(
+    fallback=yahoo_instance
+)
 
 def get_active_provider():
-    # If the user explicitly selects 'yahoo' or doesn't provide a financialdatasets key, use Yahoo Finance directly
+    # Zerodha Kite Connect is the primary provider for Indian Market Data
+    if settings.KITE_API_KEY:
+        return kiteconnect_instance
+        
     prov = settings.MARKET_DATA_PROVIDER.lower()
     if prov == "yahoo" or not settings.FINANCIAL_DATASETS_API_KEY:
         return yahoo_instance
     return financialdatasets_instance
+
 
 class MarketDataService:
     @staticmethod

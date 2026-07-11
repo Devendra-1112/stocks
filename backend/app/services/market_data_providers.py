@@ -698,3 +698,215 @@ class FinancialDatasetsProvider(BaseMarketDataProvider):
                 "published_at": art.get("date", datetime.now(timezone.utc).isoformat())
             })
         return formatted
+
+class KiteConnectProvider(BaseMarketDataProvider):
+    def __init__(self, fallback: BaseMarketDataProvider):
+        self.fallback = fallback
+        self.last_response_code = 200
+
+    def _get_client(self, db):
+        from app.services.kite_service import KiteConnectService
+        return KiteConnectService.get_client(db)
+
+    def get_stock_profile(self, symbol: str) -> Dict[str, Any]:
+        from app.core.database import SessionLocal
+        from app.services.kite_service import KiteConnectService
+        
+        db = SessionLocal()
+        try:
+            try:
+                client = self._get_client(db)
+            except Exception as auth_err:
+                logger.warning(f"Kite Connect client not available: {auth_err}. Using fallback...")
+                return self.fallback.get_stock_profile(symbol)
+
+            token = KiteConnectService.get_token_by_symbol(db, symbol)
+            if not token:
+                logger.warning(f"Could not resolve symbol {symbol} to instrument token. Using fallback...")
+                return self.fallback.get_stock_profile(symbol)
+
+            # Query Zerodha quote
+            res = client.quote([token])
+            quote_data = res.get(str(token)) or res.get(token)
+            if not quote_data:
+                logger.warning(f"No quote data returned from Zerodha for token {token} ({symbol}). Using fallback...")
+                return self.fallback.get_stock_profile(symbol)
+
+            price = quote_data.get("last_price", 0.0)
+            close = quote_data.get("ohlc", {}).get("close", 0.0)
+            change = price - close if close else 0.0
+            pct = (change / close) * 100 if close else 0.0
+
+            base_symbol = symbol.upper().strip().replace(".NS", "").replace(".BO", "")
+            profile_info = INDIAN_STOCK_PROFILES.get(base_symbol, {
+                "name": symbol,
+                "sector": "Diversified",
+                "industry": "Indian Equities"
+            })
+
+            # Retrieve fundamentals from fallback
+            fallback_profile = self.fallback.get_stock_profile(symbol)
+            mcap = fallback_profile.get("mcap", 0)
+            pe = fallback_profile.get("pe", 0.0)
+
+            return {
+                "name": profile_info["name"],
+                "price": round(price, 2),
+                "change": round(change, 2),
+                "pct": round(pct, 2),
+                "vol": quote_data.get("volume", 0),
+                "mcap": mcap,
+                "pe": pe,
+                "low52": round(fallback_profile.get("low52", price * 0.8), 2),
+                "high52": round(fallback_profile.get("high52", price * 1.2), 2),
+                "sector": profile_info["sector"],
+                "industry": profile_info["industry"]
+            }
+        except Exception as e:
+            logger.error(f"Error fetching stock profile from Kite Connect for {symbol}: {e}")
+            return self.fallback.get_stock_profile(symbol)
+        finally:
+            db.close()
+
+    def get_live_prices(self, symbols: List[str]) -> List[Dict[str, Any]]:
+        from app.core.database import SessionLocal
+        from app.services.kite_service import KiteConnectService
+        
+        if not symbols:
+            return []
+
+        db = SessionLocal()
+        try:
+            try:
+                client = self._get_client(db)
+            except Exception as auth_err:
+                logger.warning(f"Kite Connect client not available: {auth_err}. Using fallback...")
+                return self.fallback.get_live_prices(symbols)
+
+            token_map = {}
+            tokens = []
+            
+            for sym in symbols:
+                token = KiteConnectService.get_token_by_symbol(db, sym)
+                if token:
+                    tokens.append(token)
+                    token_map[token] = sym
+                    
+            if not tokens:
+                return self.fallback.get_live_prices(symbols)
+
+            res = client.quote(tokens)
+            
+            results = []
+            for token, quote_data in res.items():
+                sym = token_map.get(int(token)) or token_map.get(token)
+                if not sym:
+                    continue
+                
+                price = quote_data.get("last_price", 0.0)
+                close = quote_data.get("ohlc", {}).get("close", 0.0)
+                change = price - close if close else 0.0
+                pct = (change / close) * 100 if close else 0.0
+                
+                base_sym = sym.upper().strip().replace(".NS", "").replace(".BO", "")
+                profile_info = INDIAN_STOCK_PROFILES.get(base_sym, {
+                    "name": sym,
+                    "sector": "Diversified",
+                    "industry": "Indian Equities"
+                })
+
+                results.append({
+                    "symbol": base_sym,
+                    "name": profile_info["name"],
+                    "price": round(price, 2),
+                    "change": round(change, 2),
+                    "pct": round(pct, 2),
+                    "volume": quote_data.get("volume", 0),
+                    "market_cap": 0,
+                    "pe": 0.0,
+                    "high52": round(price * 1.2, 2),
+                    "low52": round(price * 0.8, 2),
+                    "sector": profile_info["sector"],
+                    "industry": profile_info["industry"]
+                })
+                
+            return results
+        except Exception as e:
+            logger.error(f"Error in batch get_live_prices from Kite Connect: {e}")
+            return self.fallback.get_live_prices(symbols)
+        finally:
+            db.close()
+
+    def get_historical_data(self, symbol: str, period: str = "1mo", interval: str = "1d") -> List[Dict[str, Any]]:
+        from app.core.database import SessionLocal
+        from app.services.kite_service import KiteConnectService
+        from datetime import datetime, timedelta
+        
+        db = SessionLocal()
+        try:
+            try:
+                client = self._get_client(db)
+            except Exception as auth_err:
+                logger.warning(f"Kite Connect client not available: {auth_err}. Using fallback...")
+                return self.fallback.get_historical_data(symbol, period, interval)
+
+            token = KiteConnectService.get_token_by_symbol(db, symbol)
+            if not token:
+                logger.warning(f"Could not resolve {symbol} to token in get_historical_data. Falling back...")
+                return self.fallback.get_historical_data(symbol, period, interval)
+
+            interval_map = {
+                "1m": "minute",
+                "3m": "3minute",
+                "5m": "5minute",
+                "15m": "15minute",
+                "30m": "30minute",
+                "1h": "60minute",
+                "60m": "60minute",
+                "1d": "day",
+                "1wk": "day",
+                "1mo": "day"
+            }
+            kite_interval = interval_map.get(interval, "day")
+
+            days_map = {
+                "1d": 1,
+                "5d": 5,
+                "1mo": 30,
+                "3mo": 90,
+                "1y": 365,
+                "max": 365 * 5
+            }
+            days = days_map.get(period, 30)
+            
+            end_date = datetime.now()
+            start_date = end_date - timedelta(days=days)
+
+            records = client.historical_data(
+                instrument_token=token,
+                from_date=start_date.strftime("%Y-%m-%d %H:%M:%S"),
+                to_date=end_date.strftime("%Y-%m-%d %H:%M:%S"),
+                interval=kite_interval
+            )
+
+            data_list = []
+            for r in records:
+                dt = r["date"]
+                data_list.append({
+                    "Date": dt.strftime("%Y-%m-%d %H:%M:%S" if interval not in ["1d", "1wk", "1mo"] else "%Y-%m-%d"),
+                    "Open": float(r["open"]),
+                    "High": float(r["high"]),
+                    "Low": float(r["low"]),
+                    "Close": float(r["close"]),
+                    "Volume": float(r["volume"])
+                })
+            return data_list
+        except Exception as e:
+            logger.error(f"Error fetching historical data from Kite Connect for {symbol}: {e}")
+            return self.fallback.get_historical_data(symbol, period, interval)
+        finally:
+            db.close()
+
+    def get_news(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
+        return self.fallback.get_news(ticker)
+

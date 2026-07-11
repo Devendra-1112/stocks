@@ -37,6 +37,8 @@ export default function Admin() {
   const [stats, setStats] = useState<SystemStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   const fetchStats = async () => {
     try {
@@ -50,6 +52,23 @@ export default function Admin() {
       setLoading(false);
     }
   };
+
+  const handleSync = async () => {
+    try {
+      setSyncing(true);
+      setSyncMessage(null);
+      const res = await api.post('/kite/sync-instruments');
+      setSyncMessage(res.data.message || "Sync completed successfully!");
+      setSyncing(false);
+      fetchStats();
+    } catch (err: any) {
+      console.error(err);
+      const errMsg = err.response?.data?.detail || "Failed to synchronize instruments.";
+      setSyncMessage(`Error: ${errMsg}`);
+      setSyncing(false);
+    }
+  };
+
 
   useEffect(() => {
     fetchStats();
@@ -222,6 +241,28 @@ export default function Admin() {
           <div className="bg-[#0c0d15]/50 border border-[#1f2235] p-3 rounded-xl text-[10px] text-slate-500 leading-normal flex items-start gap-1.5 mt-6">
             <ShieldAlert className="h-4.5 w-4.5 text-blue-400 flex-shrink-0" />
             <span>Sandbox Mode restricts actual API billing calls, serving simulated caches where environment variables are missing.</span>
+          </div>
+        </div>
+
+        {/* Zerodha Control */}
+        <div className="glass p-5 rounded-2xl space-y-4">
+          <div className="border-b border-[#1f2235] pb-3">
+            <h4 className="font-bold text-xs text-slate-200 uppercase tracking-wider">Zerodha Kite Connect</h4>
+          </div>
+          
+          <div className="space-y-4 text-xs">
+            <button 
+              onClick={handleSync}
+              disabled={syncing}
+              className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-500 hover:bg-emerald-600 disabled:bg-emerald-500/50 text-slate-950 font-black rounded-xl cursor-pointer transition-all"
+            >
+              {syncing ? 'Syncing...' : 'Sync Instruments Master'}
+            </button>
+            {syncMessage && (
+              <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-xl text-[10px] leading-normal font-semibold">
+                {syncMessage}
+              </div>
+            )}
           </div>
         </div>
 

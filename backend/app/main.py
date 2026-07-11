@@ -6,7 +6,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 import asyncio
 from app.core.config import settings
 from app.core.database import engine, Base, SessionLocal
-from app.api import auth, stocks, watchlists, portfolios, alerts, ai, backtest, news, admin, websocket
+from app.api import auth, stocks, watchlists, portfolios, alerts, ai, backtest, news, admin, websocket, kite
 from app.services.alerts import AlertsEngine
 
 # Set up logging
@@ -36,6 +36,7 @@ app.add_middleware(
 
 # Mount APIRouter routes
 app.include_router(auth.router, prefix=settings.API_V1_STR)
+app.include_router(kite.router, prefix=settings.API_V1_STR)
 app.include_router(stocks.router, prefix=settings.API_V1_STR)
 app.include_router(watchlists.router, prefix=settings.API_V1_STR)
 app.include_router(portfolios.router, prefix=settings.API_V1_STR)
@@ -68,6 +69,8 @@ def startup_event():
     logger.info("Scheduling WebSocket market data streams...")
     asyncio.create_task(websocket.generate_market_ticks())
     asyncio.create_task(websocket.redis_pubsub_listener())
+    asyncio.create_task(websocket.sync_kite_ticker_subscriptions())
+
 
 @app.on_event("shutdown")
 def shutdown_event():

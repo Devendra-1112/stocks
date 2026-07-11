@@ -140,3 +140,27 @@ class ChatMessage(Base):
     market_snapshot = Column(JSON, nullable=True)
     
     session = relationship("ChatSession", back_populates="messages")
+
+class InstrumentMaster(Base):
+    __tablename__ = "instrument_master"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    instrument_token = Column(Integer, unique=True, index=True, nullable=False)
+    exchange_token = Column(Integer, nullable=True)
+    tradingsymbol = Column(String, index=True, nullable=False)
+    name = Column(String, index=True, nullable=True)
+    expiry = Column(String, nullable=True)
+    strike = Column(Float, nullable=True)
+    tick_size = Column(Float, nullable=True)
+    lot_size = Column(Integer, nullable=True)
+    instrument_type = Column(String, nullable=True)
+    segment = Column(String, index=True, nullable=True)
+    exchange = Column(String, index=True, nullable=False)
+
+class KiteSession(Base):
+    __tablename__ = "kite_sessions"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    access_token = Column(String, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
