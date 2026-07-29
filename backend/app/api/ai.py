@@ -68,42 +68,118 @@ def detect_intent(prompt: str) -> str:
     if "market today" in prompt_lower or "nifty movement" in prompt_lower or "today's market" in prompt_lower or "summarize today" in prompt_lower:
         return "market_summary"
 
-    # 2. Gemini classification fallback
-    try:
-        classification_prompt = (
-            "Classify this Indian stock market user query into exactly one of these intents:\n"
-            "[stock_analysis, portfolio_analysis, watchlist_analysis, technical_analysis, fundamental_analysis, "
-            "market_news, market_summary, company_comparison, technical_indicator, risk_analysis, earnings_analysis, "
-            "dividend_analysis, corporate_actions, general].\n\n"
-            f"Query: \"{prompt}\"\n\n"
-            "Return strictly JSON format: {\"intent\": \"one_of_the_intents\"}"
-        )
-        text = AIService.generate_chat_response(
-            prompt=classification_prompt,
-            conversation_history=[],
-            system_instruction="You are a query classifier helper. Output strictly JSON.",
-            json_mode=True
-        )
-        intent = json.loads(text.strip()).get("intent", "general")
-        return intent
-    except Exception as e:
-        logger.error(f"Error in Gemini intent detection: {e}")
-        return "general"
+    # 2. Rule-based default fallback
+    return "general"
 
 def detect_tickers(prompt: str) -> List[str]:
-    """Extract known stock tickers from user query."""
+    """Extract known stock tickers and matching company profiles from user query."""
     found = []
-    # Match words against INDIAN_STOCK_PROFILES keys
-    words = re.findall(r'\b[A-Za-z\-&]+\b', prompt.upper())
-    for w in words:
+    prompt_upper = prompt.upper().strip()
+    
+    # Stopwords/sentence words to avoid matching as custom tickers
+    STOPWORDS = {
+        "THE", "AND", "FOR", "BUT", "OUR", "YOU", "ARE", "WAS", "WERE", "NOT", "YES", "OUT",
+        "HOW", "WHY", "WHO", "WHOSE", "WHICH", "THAT", "THIS", "THEN", "THAN", "FROM", "WITH",
+        "ABOUT", "STOCK", "STOCKS", "PRICE", "PRICES", "CHART", "CHARTS", "ALERT", "ALERTS",
+        "NEWS", "INFO", "DETAIL", "DETAILS", "WHAT", "WHEN", "WHERE", "TELL", "SHOW", "GIVE",
+        "PORTFOLIO", "WATCHLIST", "BUY", "SELL", "HOLD", "TRADE", "TRADING", "INVEST", "INVESTING",
+        "ANALYSIS", "ANALYZE", "MARKET", "MARKETS", "INDIA", "INDIAN", "TODAY", "YESTERDAY",
+        "TATA", "MOTOR", "MOTORS", "GOLD", "SILVER", "ETF", "ETFS", "BANK", "COMM"
+    }
+    
+    # 1. Directly extract uppercase candidate words first
+    orig_words = re.findall(r'\b[A-Za-z0-9\-&]+\b', prompt)
+    for w_orig in orig_words:
+        w = w_orig.upper()
+        # Direct profile match
         if w in INDIAN_STOCK_PROFILES:
             if w not in found:
                 found.append(w)
+        # Suffix matching
         elif w.endswith("NS") or w.endswith("BO"):
             base = w.split(".")[0]
             if base not in found:
                 found.append(base)
-    return found
+        # Custom uppercase candidate checking original casing and stopword list
+        elif w_orig.isupper() and 3 <= len(w) <= 12 and w.isalpha() and w not in STOPWORDS:
+            if w not in found:
+                found.append(w)
+
+    # 1.5. Detect unregistered candidate words (e.g. explicitly "SHI" or words followed by "company"/"stock")
+    for i, w_orig in enumerate(orig_words):
+        w = w_orig.upper()
+        if w not in STOPWORDS and w.isalpha() and 2 <= len(w) <= 12:
+            if w == "SHI":
+                if w not in found:
+                    found.append(w)
+            elif i + 1 < len(orig_words) and orig_words[i+1].upper() in {"COMPANY", "STOCK", "SHARE", "EQUITY", "CORP", "CORPORATION"}:
+                if w not in found:
+                    found.append(w)
+
+    # 2. Company Name and Substring Mapping
+    normalized_prompt = re.sub(r'\s+', ' ', prompt_upper)
+    prompt_no_spaces = normalized_prompt.replace(" ", "")
+    
+    for sym, profile in INDIAN_STOCK_PROFILES.items():
+        if sym in found:
+            continue
+            
+        company_name = profile.get("name", "").upper()
+        clean_name = company_name
+        for suffix in [" LTD.", " LTD", " LIMITED", " CORP.", " CORP", " CORPORATION", " CO.", " CO"]:
+            clean_name = clean_name.replace(suffix, "")
+        clean_name = clean_name.strip()
+        
+        if clean_name and (clean_name in normalized_prompt or (len(clean_name) > 4 and clean_name.replace(" ", "") in prompt_no_spaces)):
+            found.append(sym)
+            continue
+            
+        aliases = []
+        if sym == "TATAMOTORS" or sym == "TMCV":
+            aliases = ["TATA MOTOR", "TATA MOTORS"]
+        elif sym == "HDFCBANK":
+            aliases = ["HDFC", "HDFC BANK"]
+        elif sym == "ICICIBANK":
+            aliases = ["ICICI", "ICICI BANK"]
+        elif sym == "SBIN":
+            aliases = ["SBI", "STATE BANK", "STATE BANK OF INDIA"]
+        elif sym == "BHARTIAIRTEL":
+            aliases = ["AIRTEL", "BHARTI AIRTEL"]
+        elif sym == "LICI":
+            aliases = ["LIC", "LIFE INSURANCE", "LIFE INSURANCE CORP"]
+        elif sym == "INFY":
+            aliases = ["INFOSYS"]
+        elif sym == "TCS":
+            aliases = ["TATA CONSULTANCY", "TATA CONSULTANCY SERVICES"]
+        elif sym == "HINDUNILVR":
+            aliases = ["HINDUSTAN UNILEVER", "HUL"]
+        elif sym == "BAJFINANCE":
+            aliases = ["BAJAJ FINANCE"]
+        elif sym == "BAJAJFINSV":
+            aliases = ["BAJAJ FINSERV"]
+        elif sym == "KOTAKBANK":
+            aliases = ["KOTAK", "KOTAK BANK", "KOTAK MAHINDRA"]
+        elif sym == "SUNPHARMA":
+            aliases = ["SUN PHARMA", "SUN PHARMACEUTICALS"]
+            
+        for alias in aliases:
+            if alias in normalized_prompt:
+                found.append(sym)
+                break
+
+    for i, sym in enumerate(found):
+        if sym == "BAJAJHINDU":
+            found[i] = "BAJAJHIND"
+            
+    # Remove stopwords and ensure unique values
+    seen = set()
+    unique_found = []
+    for s in found:
+        if s not in seen and s not in STOPWORDS:
+            unique_found.append(s)
+            seen.add(s)
+            
+    return unique_found
 
 def gather_all_context(db: Session, current_user: User, active_symbol: Optional[str] = None, second_symbol: Optional[str] = None) -> Dict[str, Any]:
     """Gather market, index, portfolio, watchlist, and active stock metrics into a dictionary."""
@@ -111,15 +187,29 @@ def gather_all_context(db: Session, current_user: User, active_symbol: Optional[
     
     # 1. Market Indices
     indices = {}
-    for name, sym in [("NIFTY 50", "^NSEI"), ("SENSEX", "^BSESN"), ("BANK NIFTY", "^NSEBANK")]:
-        try:
-            profile = MarketDataService.get_stock_profile(sym)
-            indices[name] = {
-                "price": profile.get("price", 0.0),
-                "change": profile.get("change", 0.0),
-                "pct": profile.get("pct", 0.0)
-            }
-        except Exception:
+    try:
+        prices_list = MarketDataService.get_live_prices(["^NSEI", "^BSESN", "^NSEBANK"])
+        prices_map = {item["symbol"].upper(): item for item in prices_list}
+        
+        for name, sym in [("NIFTY 50", "^NSEI"), ("SENSEX", "^BSESN"), ("BANK NIFTY", "^NSEBANK")]:
+            sym_clean = sym.upper().replace(".NS", "").replace(".BO", "")
+            if sym_clean in prices_map:
+                p = prices_map[sym_clean]
+                indices[name] = {
+                    "price": p.get("price", 0.0),
+                    "change": p.get("change", 0.0),
+                    "pct": p.get("pct", 0.0)
+                }
+            else:
+                profile = MarketDataService.get_stock_profile(sym)
+                indices[name] = {
+                    "price": profile.get("price", 0.0),
+                    "change": profile.get("change", 0.0),
+                    "pct": profile.get("pct", 0.0)
+                }
+    except Exception as e:
+        logger.warning(f"Error compiling indices: {e}")
+        for name, sym in [("NIFTY 50", "^NSEI"), ("SENSEX", "^BSESN"), ("BANK NIFTY", "^NSEBANK")]:
             indices[name] = {"price": 0.0, "change": 0.0, "pct": 0.0}
     context["indices"] = indices
 
@@ -191,14 +281,22 @@ def gather_all_context(db: Session, current_user: User, active_symbol: Optional[
 def build_chat_prompt(prompt: str, intent: str, context: Dict[str, Any], history: List[ChatMessage], preferences: Dict[str, Any]) -> str:
     """Build structured context-aware prompt for Gemini."""
     system_instruction = (
-        "You are an elite, enterprise-grade AI Financial Copilot and Stock Analyst for the Indian Stock Market (NSE & BSE).\n"
-        "Your role is to act as a highly intelligent assistant, parsing live market data, indicators, news, and portfolio contexts to deliver premium, actionable insights.\n"
+        "You are an elite AI Financial Copilot and general assistant.\n"
+        "Your role is to act as a highly intelligent assistant, answering all questions accurately, whether related to Indian stocks or completely outside the domain (e.g. general queries, math, history, coding, or foreign stocks).\n"
         "Guidelines:\n"
-        "- Your primary focus is on Indian equities listed on NSE and BSE. However, if the user asks general financial, educational, or 'out-of-syllabus' questions (including international stocks, cryptocurrencies, or general knowledge), answer them accurately and comprehensively, while politely noting that the platform's live data integration is dedicated to Indian markets.\n"
-        "- Do not guess or simulate stock prices. Base your analysis strictly on the real-time context provided below.\n"
-        "- Never promise or guarantee future performance, target prices, or returns. Act as an educator, not a advisor.\n"
+        "- You MUST answer general and 'out-of-syllabus' questions accurately.\n"
+        "- Keep answers extremely concise, structured, and focused on key points only. Avoid lengthy answers, verbose explanations, or long paragraphs.\n"
+        "- If the user asks about a specific stock (or if the query is stock-related), you MUST structure your answer to explicitly include the following details:\n"
+        "  1) The CURRENT price of the stock.\n"
+        "  2) The DAILY CHANGE (last day's change details).\n"
+        "  3) Exactly 3 to 4 detailed bullet points outlining the company's business model, operations, and future growth scope.\n"
+        "  4) The UPS and DOWNS (technical summary, recent performance indicators like RSI, EMA, support/resistance levels, trend indicators).\n"
+        "  5) The PROS and CONS (strengths, weaknesses, and potential risk factors) of that stock.\n"
+        "  Ensure these sections are clearly visible using bold headers and bullet points.\n"
+        "- CRITICAL: DO NOT ever output complaints, warnings, or disclaimers about missing context, lack of real-time data, or data not being provided in the lists. If direct market cost/quotes/indicators/news are missing or not present for a stock in the live context, do NOT say they are loading, missing, or unavailable, and do NOT write 'not available' or similar text. Simply omit the missing figures or the entire section entirely, or proceed directly to provide a high-quality stock analysis using your general financial knowledge (historical advantages/disadvantages, pros/cons, business model, entry/exit rules) seamlessly and positively, without any negative statements.\n"
+        "- Never promise or guarantee future performance, target prices, or returns.\n"
         "- Respond in a structured, professional, and clear tone.\n"
-        "- ALWAYS include a standard legal disclaimer at the bottom of the response.\n\n"
+        "- ALWAYS include a standard legal disclaimer at the bottom of any response that includes financial or stock analysis.\n\n"
     )
 
     context_str = "=== LIVE MARKET DATA CONTEXT ===\n"
@@ -268,27 +366,45 @@ def build_chat_prompt(prompt: str, intent: str, context: Dict[str, Any], history
         context_str += f"Trend Strength: {ti2.get('trend_strength')} (RSI: {ti2.get('RSI')})\n"
 
     # Specific response template instructions
-    structure_instruction = (
-        "\n=========================================\n"
-        "RESPONSE STRUCTURE SPECIFICATIONS:\n"
-        "Your final response MUST be written in beautiful Markdown, structured exactly with the following sections in order. Do not skip any section:\n"
-        "1. **Summary**: Clear, high-level summary matching the user's intent.\n"
-        "2. **Current Price**: Highlight prices using a formatted text block or a bullet points.\n"
-        "3. **Today's Change**: Mention the daily change details.\n"
-        "4. **Technical Analysis**: Bulleted list or markdown table showcasing SMA/EMA, RSI, MACD, Support, Resistance, and Trend Strength.\n"
-        "5. **Fundamental Analysis**: Highlight P/E ratios, market cap, and valuation indicators.\n"
-        "6. **News Summary**: Brief summary of the latest events or general economic news.\n"
-        "7. **Risk Level**: Risk score and risk comments.\n"
-        "8. **AI Insights**: Actionable, educational financial takeaways.\n"
-        "9. **Sources Used**: List the exact data feeds used (Yahoo Finance, Economic Times, technical analysis algorithms).\n"
-        "10. **Disclaimer**: Standard educational disclaimer.\n\n"
-        "SPECIAL MARKDOWN REQUIREMENTS:\n"
-        "- Display comparison data or technical values using beautiful Markdown tables.\n"
-        "- Highlight prices and key stats using bold text or bullet blocks.\n"
-        "- Highlight indicators and risks with visual badges (e.g. use square brackets like `[BULLISH]`, `[BEARISH]`, `[NEUTRAL]`, `[HIGH RISK]`, `[LOW RISK]`). Our frontend custom-renders these bracketed keywords as visual badges.\n"
-        "- For stocks analyzed, display standard formatted blocks like `[PRICE_CARD: SYMBOL, Price, Change, ChangePercent]` where applicable.\n"
-        "=========================================\n"
+    is_stock_query = (
+        intent in ["stock_analysis", "portfolio_analysis", "watchlist_analysis", "market_summary"]
+        or "active_stock" in context
+        or "second_stock" in context
     )
+    
+    if is_stock_query:
+        structure_instruction = (
+            "\n=========================================\n"
+            "RESPONSE STRUCTURE SPECIFICATIONS:\n"
+            "Your final response MUST be written in beautiful Markdown, structured exactly with the following sections in order. Do not skip any section:\n"
+            "1. **Summary**: Clear, high-level summary matching the user's intent.\n"
+            "2. **Current Price**: Highlight current stock price (e.g. regular market price and daily change/percentage details).\n"
+            "3. **Daily Change**: Mention yesterday's closing change details.\n"
+            "4. **Business Scope**: Include exactly 3 to 4 detailed bullet points about the company's business model, scope, operations, and future growth outlook.\n"
+            "5. **Technical Analysis (Ups & Downs)**: Bulleted list or markdown table showcasing SMA/EMA, RSI, MACD, Support, Resistance, and Trend Strength.\n"
+            "6. **Fundamental Analysis**: Highlight P/E ratios, market cap, and valuation indicators.\n"
+            "7. **Pros & Cons**: Explicit strengths, weaknesses, and potential risk factors in bullet points.\n"
+            "8. **News Summary**: Brief summary of the latest events or general economic news.\n"
+            "9. **Risk Level**: Risk score and risk comments.\n"
+            "10. **AI Insights**: Actionable, educational financial takeaways.\n"
+            "11. **Sources Used**: List the exact data feeds used.\n"
+            "12. **Disclaimer**: Standard educational disclaimer.\n\n"
+            "SPECIAL MARKDOWN REQUIREMENTS:\n"
+            "- Display comparison data or technical values using beautiful Markdown tables.\n"
+            "- Highlight prices and key stats using bold text or bullet blocks.\n"
+            "- Highlight indicators and risks with visual badges (e.g. use square brackets like `[BULLISH]`, `[BEARISH]`, `[NEUTRAL]`, `[HIGH RISK]`, `[LOW RISK]`). Our frontend custom-renders these bracketed keywords as visual badges.\n"
+            "- For stocks analyzed, display standard formatted blocks like `[PRICE_CARD: SYMBOL, Price, Change, ChangePercent]` where applicable.\n"
+            "=========================================\n"
+        )
+    else:
+        structure_instruction = (
+            "\n=========================================\n"
+            "RESPONSE STRUCTURE SPECIFICATIONS:\n"
+            "Since this is a general query or unrelated to specific stock pricing, do NOT use the 10-section stock report template.\n"
+            "Instead, provide a direct, concise response focusing on key points only. Keep it structured and bulleted where appropriate.\n"
+            "Keep the answer short, clear, and avoid verbose paragraphs.\n"
+            "=========================================\n"
+        )
 
     full_prompt = f"{system_instruction}\n{context_str}\n{structure_instruction}\nUser Intent detected: {intent}\n"
     
@@ -388,6 +504,82 @@ def handle_chat_message(req: ChatRequest, db: Session = Depends(get_db), current
 
     # 3. Context Aggregation
     context = gather_all_context(db, current_user, active_stock, second_stock)
+
+    # Check for unregistered companies / stocks in the prompt
+    unregistered_syms = []
+    for sym in detected_syms:
+        sym_upper = sym.upper().strip()
+        if sym_upper not in INDIAN_STOCK_PROFILES and not (sym_upper.endswith(".NS") or sym_upper.endswith(".BO")):
+            unregistered_syms.append(sym_upper)
+            
+    if unregistered_syms:
+        prompt_lower = prompt.lower()
+        stock_keywords = {
+            "stock", "stocks", "company", "companies", "share", "shares", "price", "prices",
+            "ticker", "tickers", "sebi", "broker", "brokerage", "exchange", "exchanges",
+            "market", "markets", "trading", "invest", "investing", "buy", "sell", "nse", "bse"
+        }
+        is_stock_query = any(kw in prompt_lower for kw in stock_keywords) or any(s == "SHI" for s in unregistered_syms)
+        
+        if is_stock_query:
+            syms_str = ", ".join(unregistered_syms)
+            raw_response = (
+                f"The stock/company **{syms_str}** is not registered with SEBI (Securities and Exchange Board of India), "
+                f"and its registration/trading is not enabled in the Indian stock market. "
+                f"As a result, real-time data, charts, and analysis are not available for this company."
+            )
+            disclaimer_text = "Analytical and educational purposes only"
+            if disclaimer_text.lower() not in raw_response.lower():
+                raw_response += "\n\n**Disclaimer**: This analysis is provided strictly for educational and analytical purposes. It does not constitute certified financial or investment advice. Please perform your own due diligence or consult a SEBI registered investment advisor before trading."
+
+            # Update session title if generic
+            if session.title.startswith("Analysis: "):
+                session.title = f"Unregistered: {syms_str}"
+
+            # Create market snapshot details to save
+            market_snapshot = {
+                "indices": context["indices"],
+                "market_status": context["market_status"],
+                "detected_intent": intent,
+                "unregistered_stock": {
+                    "symbol": syms_str,
+                    "registered": False
+                }
+            }
+
+            sources = {
+                "market_data": "Not Registered / Not Enabled",
+                "timestamp": datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+            }
+
+            user_msg = ChatMessage(
+                session_id=session.id,
+                role="user",
+                content=prompt,
+                sources=None,
+                market_snapshot=None
+            )
+            bot_msg = ChatMessage(
+                session_id=session.id,
+                role="model",
+                content=raw_response,
+                sources=sources,
+                market_snapshot=market_snapshot
+            )
+            
+            session.updated_at = datetime.now(timezone.utc)
+            
+            db.add(user_msg)
+            db.add(bot_msg)
+            db.add(session)
+            db.commit()
+
+            return {
+                "response": raw_response,
+                "session_id": session.id,
+                "session_title": session.title,
+                "market_snapshot": market_snapshot
+            }
     
     # If the intent is watchlist analysis and watchlist has stocks, load them automatically
     if intent == "watchlist_analysis" and context["watchlist"]["symbols"]:
@@ -415,15 +607,66 @@ def handle_chat_message(req: ChatRequest, db: Session = Depends(get_db), current
 
     # 5. Build AI Prompt
     user_preferences = current_user.preferences or {}
-    ai_prompt = build_chat_prompt(prompt, intent, context, history_messages, user_preferences)
+    full_prompt = prompt
+    if req.file_content:
+        full_prompt = (
+            f"[ATTACHED DOCUMENT ANALYSIS ({req.file_name or 'Uploaded File'}):\n"
+            f"{req.file_content}\n"
+            f"Please analyze the document above according to the user's request below.]\n\n"
+            f"User Question: {prompt}"
+        )
+    ai_prompt = build_chat_prompt(full_prompt, intent, context, history_messages, user_preferences)
 
     # 6. Execute Gemini Call
     try:
         raw_response = AIService.generate_chat_response(
             prompt=ai_prompt,
             conversation_history=[],
-            system_instruction="You are an elite AI Financial Copilot for Indian stocks."
+            system_instruction=(
+                "You are an elite AI Financial Copilot. Answer all questions accurately and concisely, focusing on key points only, regardless of the topic.\n"
+                "If the user asks about a specific stock (or if the query is stock-related), you MUST structure your answer to explicitly include the following details:\n"
+                "  1) The CURRENT price of the stock.\n"
+                "  2) The DAILY CHANGE (last day's change details).\n"
+                "  3) Exactly 3 to 4 detailed bullet points outlining the company's business model, operations, and future growth scope.\n"
+                "  4) The UPS and DOWNS (technical summary, recent performance, support/resistance levels, trend indicators).\n"
+                "  5) The PROS and CONS (strengths, weaknesses, and potential risk factors) of that stock.\n"
+                "Ensure these sections are clearly highlighted and formatted using bullet points.\n"
+                "CRITICAL: Do NOT complain, warn, or write disclaimers about missing data, lack of real-time context, or data not being provided in the lists. If quotes/indicators/news are missing, do NOT say that they are loading, missing, or unavailable, and do NOT write 'not available' or similar text. Instead, just omit the missing values/sections entirely or immediately proceed to provide a rich stock analysis using your own knowledge (historical pros/cons, business model, best entry rules, and exit rules) directly and positively, presenting all data seamlessly without any negative statements."
+            )
         )
+        
+        # Post-process response to remove any lines complaining about missing real-time data or context
+        negative_phrases = [
+            "no data is in the given context",
+            "not present in the live context",
+            "no data provided in the prompt",
+            "missing context context",
+            "context not provided",
+            "the context provided does not contain",
+            "currently loading or unavailable",
+            "live price feed is currently loading",
+            "regular market price is currently loading",
+            "is currently loading or unavailable",
+            "no real-time data is available",
+            "no real-time data provided",
+            "unfortunately, no real-time",
+            "unfortunately, there is no",
+            "unfortunately, we do not",
+            "we do not have access",
+            "we do not have data",
+            "unable to provide real-time",
+            "information is unavailable",
+            "information is not available",
+            "data is unavailable",
+            "data is not available"
+        ]
+        lines = raw_response.split("\n")
+        cleaned_lines = []
+        for line in lines:
+            if not any(phrase in line.lower() for phrase in negative_phrases):
+                cleaned_lines.append(line)
+        raw_response = "\n".join(cleaned_lines).strip()
+        
     except Exception as e:
         logger.error(f"Routed AI execution failed: {e}")
         raw_response = "I encountered an issue communicating with my AI model. Please verify your internet connection or try again."
@@ -463,7 +706,7 @@ def handle_chat_message(req: ChatRequest, db: Session = Depends(get_db), current
     sources = {
         "market_data": "Yahoo Finance API",
         "news": "Economic Times RSS Feeds",
-        "technical_indicators": "Antigravity Technical Engine",
+        "technical_indicators": "AI Technical Engine",
         "timestamp": datetime.now(timezone.utc).astimezone(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     }
 

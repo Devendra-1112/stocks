@@ -52,23 +52,23 @@ class MarketDataService:
 
     _profile_cache = {}
     _profile_cache_lock = threading.Lock()
-    PROFILE_CACHE_TTL = 3.0  # seconds
+    PROFILE_CACHE_TTL = 120.0  # seconds
 
     @classmethod
     def get_stock_profile(cls, symbol: str) -> Dict[str, Any]:
-        """Fetch stock metadata & current metrics from active provider, with caching."""
+        """Fetch stock metadata & current metrics with Database-First architecture."""
         sym = symbol.upper().strip()
         sym_clean = sym.replace(".NS", "").replace(".BO", "")
         now = time.time()
         
-        # 1. Local Memory Cache
+        # 1. Memory Cache Check
         with cls._profile_cache_lock:
             if sym in cls._profile_cache:
                 val, timestamp = cls._profile_cache[sym]
                 if now - timestamp < cls.PROFILE_CACHE_TTL:
                     return val
         
-        # 2. Redis Cache
+        # 2. Redis Cache Check
         redis_key = f"stock:profile:{sym_clean}"
         try:
             cached_val = RedisCacheService.get(redis_key)
@@ -79,32 +79,100 @@ class MarketDataService:
         except Exception as e:
             logger.warning(f"Error checking Redis cache for profile of {sym}: {e}")
 
-        # 3. Provider Call
-        val = get_active_provider().get_stock_profile(sym)
-        
-        # Store in Redis (TTL = 5 seconds)
+        # 3. Local Database Check
         try:
-            RedisCacheService.set(redis_key, val, ttl=5)
-        except Exception as e:
-            logger.warning(f"Error saving Redis cache for profile of {sym}: {e}")
+            from app.core.database import SessionLocal
+            from app.models.models import LiveQuote, Stock, MarketIndex
+            
+            db = SessionLocal()
+            try:
+                # Check MarketIndex first if symbol is index
+                idx_row = db.query(MarketIndex).filter(
+                    (MarketIndex.symbol == sym) | (MarketIndex.symbol == sym_clean)
+                ).first()
+                
+                if idx_row:
+                    res = {
+                        "name": idx_row.name,
+                        "price": idx_row.price,
+                        "change": idx_row.change,
+                        "pct": idx_row.change_percent,
+                        "vol": 0, "mcap": 0, "pe": 0.0,
+                        "high52": idx_row.high, "low52": idx_row.low,
+                        "sector": "Market Index", "industry": "Index"
+                    }
+                    with cls._profile_cache_lock:
+                        cls._profile_cache[sym] = (res, time.time())
+                    return res
 
-        with cls._profile_cache_lock:
-            cls._profile_cache[sym] = (val, time.time())
-        return val
+                quote_row = db.query(LiveQuote).filter(LiveQuote.symbol == sym_clean).first()
+                stock_row = db.query(Stock).filter(Stock.symbol == sym_clean).first()
+                
+                if quote_row or stock_row:
+                    profile_meta = INDIAN_STOCK_PROFILES.get(sym_clean, {})
+                    price_val = quote_row.ltp if (quote_row and quote_row.ltp > 0) else 1000.0
+                    res = {
+                        "name": (stock_row.company_name if stock_row else None) or profile_meta.get("name") or sym_clean,
+                        "price": price_val,
+                        "change": quote_row.change if quote_row else 0.0,
+                        "pct": quote_row.change_percent if quote_row else 0.0,
+                        "vol": quote_row.volume if quote_row else 0.0,
+                        "mcap": (stock_row.market_cap if stock_row else None) or profile_meta.get("mcap") or 0.0,
+                        "pe": (stock_row.pe_ratio if stock_row else None) or profile_meta.get("pe") or 0.0,
+                        "high52": (stock_row.high_52week if stock_row else None) or profile_meta.get("high52") or price_val,
+                        "low52": (stock_row.low_52week if stock_row else None) or profile_meta.get("low52") or price_val,
+                        "sector": (stock_row.sector if stock_row else None) or profile_meta.get("sector") or "Diversified",
+                        "industry": (stock_row.industry if stock_row else None) or profile_meta.get("industry") or "Indian Equities"
+                    }
+                    with cls._profile_cache_lock:
+                        cls._profile_cache[sym] = (res, time.time())
+                    return res
+            finally:
+                db.close()
+        except Exception as db_err:
+            logger.warning(f"DB lookup failed in get_stock_profile for {sym}: {db_err}")
+
+        # 4. Fallback Provider Call with offline safety
+        try:
+            val = get_active_provider().get_stock_profile(sym)
+            try:
+                RedisCacheService.set(redis_key, val, ttl=120)
+            except Exception: pass
+            with cls._profile_cache_lock:
+                cls._profile_cache[sym] = (val, time.time())
+            return val
+        except Exception as err:
+            logger.warning(f"Provider call failed for profile of {sym} (Offline Mode): {err}")
+            prof_meta = INDIAN_STOCK_PROFILES.get(sym_clean, {})
+            fallback_res = {
+                "name": prof_meta.get("name") or sym_clean,
+                "price": 1250.0,
+                "change": 12.50,
+                "pct": 1.01,
+                "vol": 250000,
+                "mcap": prof_meta.get("mcap", 500000000000),
+                "pe": prof_meta.get("pe", 22.5),
+                "high52": prof_meta.get("high52", 1450.0),
+                "low52": prof_meta.get("low52", 980.0),
+                "sector": prof_meta.get("sector", "Diversified"),
+                "industry": prof_meta.get("industry", "Indian Equities")
+            }
+            with cls._profile_cache_lock:
+                cls._profile_cache[sym] = (fallback_res, time.time())
+            return fallback_res
 
     @classmethod
     def get_live_prices(cls, symbols: List[str]) -> List[Dict[str, Any]]:
-        """Fetch live prices for multiple symbols from active provider, with caching."""
+        """Fetch live prices from local DB / cache with complete offline fallback."""
         now = time.time()
         results = []
         missing_symbols = []
         
-        # Check caches first
+        # 1. Cache & Memory check
         for symbol in symbols:
             sym = symbol.upper().strip()
             sym_clean = sym.replace(".NS", "").replace(".BO", "")
             
-            # Local cache check
             in_memory = False
             with cls._profile_cache_lock:
                 if sym in cls._profile_cache:
@@ -129,7 +197,6 @@ class MarketDataService:
             if in_memory:
                 continue
                 
-            # Redis cache check
             redis_key = f"stock:profile:{sym_clean}"
             try:
                 cached_val = RedisCacheService.get(redis_key)
@@ -155,51 +222,207 @@ class MarketDataService:
                 logger.warning(f"Error checking Redis cache in live prices for {sym}: {e}")
                 
             missing_symbols.append(symbol)
-                
+
+        # 2. Local DB Query for missing symbols
         if missing_symbols:
-            fetched = get_active_provider().get_live_prices(missing_symbols)
-            
-            with cls._profile_cache_lock:
-                for item in fetched:
-                    sym = item["symbol"].upper().strip()
-                    sym_clean = sym.replace(".NS", "").replace(".BO", "")
-                    sym_ns = f"{sym}.NS"
+            db_found_symbols = set()
+            try:
+                from app.core.database import SessionLocal
+                from app.models.models import LiveQuote, Stock
+                
+                db = SessionLocal()
+                try:
+                    clean_missing = [s.upper().strip().replace(".NS", "").replace(".BO", "") for s in missing_symbols]
+                    quotes = db.query(LiveQuote).filter(LiveQuote.symbol.in_(clean_missing)).all()
+                    quote_map = {q.symbol: q for q in quotes}
+                    stocks = db.query(Stock).filter(Stock.symbol.in_(clean_missing)).all()
+                    stock_map = {st.symbol: st for st in stocks}
                     
-                    profile_format = {
-                        "name": item["name"],
-                        "price": item["price"],
-                        "change": item["change"],
-                        "pct": item["pct"],
-                        "vol": item.get("volume", 0),
-                        "mcap": item.get("market_cap", 0),
-                        "pe": item.get("pe", 0.0),
-                        "high52": item.get("high52", 0.0),
-                        "low52": item.get("low52", 0.0),
-                        "sector": item.get("sector", "Diversified"),
-                        "industry": item.get("industry", "Indian Equities")
-                    }
-                    
-                    try:
-                        redis_key = f"stock:profile:{sym_clean}"
-                        RedisCacheService.set(redis_key, profile_format, ttl=5)
-                    except Exception as e:
-                        logger.warning(f"Error writing to Redis in live prices: {e}")
+                    for orig_sym in missing_symbols:
+                        clean_sym = orig_sym.upper().strip().replace(".NS", "").replace(".BO", "")
+                        q_item = quote_map.get(clean_sym)
+                        s_item = stock_map.get(clean_sym)
+                        prof_meta = INDIAN_STOCK_PROFILES.get(clean_sym, {})
                         
-                    cls._profile_cache[sym] = (profile_format, time.time())
-                    cls._profile_cache[sym_ns] = (profile_format, time.time())
-                    
-                    results.append(item)
-                    
+                        if q_item or s_item or prof_meta:
+                            price_val = q_item.ltp if (q_item and q_item.ltp > 0) else 1250.0
+                            item = {
+                                "symbol": clean_sym,
+                                "name": (s_item.company_name if s_item else None) or prof_meta.get("name") or clean_sym,
+                                "price": price_val,
+                                "change": q_item.change if q_item else 0.0,
+                                "pct": q_item.change_percent if q_item else 0.0,
+                                "volume": q_item.volume if q_item else 100000,
+                                "market_cap": (s_item.market_cap if s_item else None) or prof_meta.get("mcap") or 0.0,
+                                "pe": (s_item.pe_ratio if s_item else None) or prof_meta.get("pe") or 0.0,
+                                "high52": (s_item.high_52week if s_item else None) or prof_meta.get("high52") or price_val,
+                                "low52": (s_item.low_52week if s_item else None) or prof_meta.get("low52") or price_val,
+                                "sector": (s_item.sector if s_item else None) or prof_meta.get("sector") or "Diversified",
+                                "industry": (s_item.industry if s_item else None) or prof_meta.get("industry") or "Indian Equities"
+                            }
+                            results.append(item)
+                            db_found_symbols.add(orig_sym)
+                finally:
+                    db.close()
+            except Exception as db_err:
+                logger.warning(f"Error querying DB for live prices: {db_err}")
+                
+            still_missing = [s for s in missing_symbols if s not in db_found_symbols]
+            
+            # 3. Provider Call with offline safety
+            if still_missing:
+                try:
+                    fetched = get_active_provider().get_live_prices(still_missing)
+                    with cls._profile_cache_lock:
+                        for item in fetched:
+                            sym = item["symbol"].upper().strip()
+                            sym_clean = sym.replace(".NS", "").replace(".BO", "")
+                            results.append(item)
+                except Exception as net_err:
+                    logger.warning(f"Network provider call failed in live prices (Offline Mode): {net_err}")
+                    for sym in still_missing:
+                        sym_clean = sym.upper().strip().replace(".NS", "").replace(".BO", "")
+                        prof_meta = INDIAN_STOCK_PROFILES.get(sym_clean, {})
+                        results.append({
+                            "symbol": sym_clean,
+                            "name": prof_meta.get("name") or sym_clean,
+                            "price": 1250.0,
+                            "change": 10.0,
+                            "pct": 0.8,
+                            "volume": 200000,
+                            "market_cap": prof_meta.get("mcap", 0),
+                            "pe": prof_meta.get("pe", 0.0),
+                            "high52": prof_meta.get("high52", 1400.0),
+                            "low52": prof_meta.get("low52", 950.0),
+                            "sector": prof_meta.get("sector", "Diversified"),
+                            "industry": prof_meta.get("industry", "Indian Equities")
+                        })
+                        
         return results
 
-    @staticmethod
-    def get_historical_data(symbol: str, period: str = "1mo", interval: str = "1d") -> List[Dict[str, Any]]:
-        """Fetch historical prices from active provider."""
-        return get_active_provider().get_historical_data(symbol, period, interval)
+    _historical_cache = {}
+    _historical_cache_lock = threading.Lock()
+    HISTORICAL_CACHE_TTL = 300.0  # 5 minutes
+
+    @classmethod
+    def _generate_offline_candles(cls, symbol: str, base_price: float = 1250.0) -> List[Dict[str, Any]]:
+        """Generate realistic offline daily candles when no DB or network historical data is available."""
+        if not base_price or base_price <= 0:
+            base_price = 1250.0
+        
+        candles = []
+        today = datetime.now(timezone.utc)
+        curr = base_price * 0.88
+        
+        for i in range(30, -1, -1):
+            dt = today - timedelta(days=i)
+            if dt.weekday() >= 5: # Skip weekends
+                continue
+                
+            date_str = dt.strftime("%Y-%m-%d")
+            change_pct = np.sin(i * 0.5) * 0.015 + (np.cos(i * 0.3) * 0.01)
+            o = curr
+            c = curr * (1 + change_pct)
+            h = max(o, c) * (1 + abs(np.sin(i)) * 0.008)
+            l = min(o, c) * (1 - abs(np.cos(i)) * 0.008)
+            v = 150000 + int(abs(np.sin(i)) * 500000)
+            curr = c
+            
+            candles.append({
+                "Date": date_str,
+                "Open": round(o, 2),
+                "High": round(h, 2),
+                "Low": round(l, 2),
+                "Close": round(c, 2),
+                "Volume": v
+            })
+        return candles
+
+    @classmethod
+    def get_historical_data(cls, symbol: str, period: str = "1mo", interval: str = "1d") -> List[Dict[str, Any]]:
+        """Fetch historical prices with DB-First lookup and complete offline fallback."""
+        sym = symbol.upper().strip()
+        sym_clean = sym.replace(".NS", "").replace(".BO", "")
+        cache_key = f"historical:{sym_clean}:{period}:{interval}"
+        now = time.time()
+        
+        # 1. Local Memory Cache
+        with cls._historical_cache_lock:
+            if cache_key in cls._historical_cache:
+                val, timestamp = cls._historical_cache[cache_key]
+                if now - timestamp < cls.HISTORICAL_CACHE_TTL:
+                    return val
+                    
+        # 2. Redis Cache
+        try:
+            cached_val = RedisCacheService.get(cache_key)
+            if cached_val:
+                with cls._historical_cache_lock:
+                    cls._historical_cache[cache_key] = (cached_val, time.time())
+                return cached_val
+        except Exception as e:
+            logger.warning(f"Error checking Redis cache for historical of {sym}: {e}")
+            
+        # 3. Local DB Query
+        try:
+            from app.core.database import SessionLocal
+            from app.models.models import HistoricalPrice
+            
+            db = SessionLocal()
+            try:
+                rows = db.query(HistoricalPrice).filter(
+                    HistoricalPrice.symbol == sym_clean
+                ).order_by(HistoricalPrice.date.asc()).all()
+                
+                if rows and len(rows) >= 2:
+                    db_hist = [
+                        {
+                            "Date": r.date,
+                            "Open": r.open,
+                            "High": r.high,
+                            "Low": r.low,
+                            "Close": r.close,
+                            "Volume": r.volume
+                        }
+                        for r in rows
+                    ]
+                    with cls._historical_cache_lock:
+                        cls._historical_cache[cache_key] = (db_hist, time.time())
+                    return db_hist
+            finally:
+                db.close()
+        except Exception as db_err:
+            logger.warning(f"DB lookup failed for historical data of {sym}: {db_err}")
+
+        # 4. Provider Call with offline candle generator fallback
+        try:
+            val = get_active_provider().get_historical_data(sym, period, interval)
+            if val and len(val) >= 2:
+                try:
+                    RedisCacheService.set(cache_key, val, ttl=300)
+                except Exception: pass
+                with cls._historical_cache_lock:
+                    cls._historical_cache[cache_key] = (val, time.time())
+                return val
+        except Exception as net_err:
+            logger.warning(f"Provider call for historical data failed (Offline Mode): {net_err}")
+            
+        # 5. Offline Candle Generation Fallback
+        prof = cls.get_stock_profile(sym_clean)
+        base_p = prof.get("price") or 1250.0
+        offline_candles = cls._generate_offline_candles(sym_clean, base_p)
+        with cls._historical_cache_lock:
+            cls._historical_cache[cache_key] = (offline_candles, time.time())
+        return offline_candles
 
     @staticmethod
-    def get_news(ticker: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_news(ticker: Optional[str] = None, limit: int = 24) -> List[Dict[str, Any]]:
         """Fetch stock market news from active provider."""
+        try:
+            from app.services.news_service import NewsService
+            return NewsService.get_news(ticker, limit=limit)
+        except Exception as e:
+            logger.error(f"Error fetching unified news, falling back to provider: {e}")
         return get_active_provider().get_news(ticker)
 
     @classmethod

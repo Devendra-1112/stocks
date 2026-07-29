@@ -31,3 +31,10 @@ Thumbs.db
 *.njsproj
 *.sln
 *.sw?
+
+# Agent scratch & temporary artifacts
+scratch/
+backend/scratch/
+walkthrough.md
+implementation_plan.md
+

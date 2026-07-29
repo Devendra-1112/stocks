@@ -17,7 +17,11 @@ import {
   Activity,
   Info,
   Globe,
-  ArrowRight
+  ArrowRight,
+  Volume2,
+  VolumeX,
+  Paperclip,
+  X
 } from 'lucide-react';
 
 interface ChatSession {
@@ -79,8 +83,18 @@ export default function AIChat() {
   
   // Expand states for market snapshots in messages
   const [expandedSnapshots, setExpandedSnapshots] = useState<Record<number, boolean>>({});
+  const [attachedFile, setAttachedFile] = useState<{ name: string; content: string } | null>(null);
+  const [speakingMessageId, setSpeakingMessageId] = useState<number | null>(null);
 
   const bottomRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Cleanup speech on unmount
+  useEffect(() => {
+    return () => {
+      window.speechSynthesis.cancel();
+    };
+  }, []);
 
   // Fetch all chat sessions on mount
   useEffect(() => {
@@ -153,12 +167,96 @@ export default function AIChat() {
     }
   };
 
+  const handleSpeak = (text: string, msgIdx: number) => {
+    if (speakingMessageId === msgIdx) {
+      window.speechSynthesis.cancel();
+      setSpeakingMessageId(null);
+    } else {
+      window.speechSynthesis.cancel();
+      
+      let cleanText = text;
+      
+      // Parse JSON strings to speech text if applicable
+      if (cleanText.trim().startsWith('{') || cleanText.trim().startsWith('[')) {
+        try {
+          const parsed = JSON.parse(cleanText);
+          if (parsed.summary) {
+            cleanText = parsed.summary;
+          } else if (parsed.content) {
+            cleanText = parsed.content;
+          } else if (typeof parsed === 'object') {
+            cleanText = Object.values(parsed).filter(v => typeof v === 'string').join(". ");
+          }
+        } catch (e) {
+          // ignore parsing error
+        }
+      }
+
+      cleanText = cleanText
+        // Replace markdown links [Label](URL) with just the Label
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        // Remove system price card tags
+        .replace(/\[PRICE_CARD:.*?\]/g, "")
+        // Remove other brackets contents
+        .replace(/\[.*?\]/g, "")
+        // Remove remaining parenthetical details/URLs
+        .replace(/\(.*?\)/g, "")
+        // Strip HTML tags
+        .replace(/<\/?[^>]+(>|$)/g, "")
+        // Clean markdown indicators
+        .replace(/[#*`\-_|~]/g, "")
+        .trim();
+
+      if (!cleanText) {
+        cleanText = "No readable text content found.";
+      }
+      
+      const utterance = new SpeechSynthesisUtterance(cleanText);
+      
+      // Select preferred English speaking voice
+      const voices = window.speechSynthesis.getVoices();
+      const preferredVoice = voices.find(v => v.lang.startsWith('en-IN') || v.lang.startsWith('en-US') || v.lang.startsWith('en-GB'));
+      if (preferredVoice) {
+        utterance.voice = preferredVoice;
+      }
+      
+      utterance.rate = 0.95; // Slightly slower pace for financial report clarity
+      utterance.onend = () => setSpeakingMessageId(null);
+      utterance.onerror = () => setSpeakingMessageId(null);
+      
+      setSpeakingMessageId(msgIdx);
+      window.speechSynthesis.speak(utterance);
+    }
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const content = event.target?.result as string;
+      setAttachedFile({
+        name: file.name,
+        content: content || ""
+      });
+    };
+    reader.readAsText(file);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  };
+
   const handleSend = async (textToSend: string) => {
     if (!textToSend.trim() || loading) return;
 
+    const displayContent = attachedFile 
+      ? `${textToSend}\n\n📎 *Attached document: ${attachedFile.name}*`
+      : textToSend;
+
     const userMsg: ChatMessage = { 
       role: 'user', 
-      content: textToSend,
+      content: displayContent,
       timestamp: new Date().toISOString()
     };
     
@@ -168,10 +266,16 @@ export default function AIChat() {
     setLoadingPhase(0);
     setError(null);
 
+    const payloadFileContent = attachedFile?.content || null;
+    const payloadFileName = attachedFile?.name || null;
+    setAttachedFile(null);
+
     try {
       const res = await api.post('/ai/chat', {
         prompt: textToSend,
-        session_id: activeSessionId
+        session_id: activeSessionId,
+        file_content: payloadFileContent,
+        file_name: payloadFileName
       });
 
       // Update sessions list (dynamic title renaming might have happened)
@@ -187,7 +291,7 @@ export default function AIChat() {
         sources: {
           market_data: "Yahoo Finance API",
           news: "Economic Times RSS",
-          technical_indicators: "Antigravity Technical Engine",
+          technical_indicators: "AI Technical Engine",
           timestamp: new Date().toLocaleTimeString()
         },
         market_snapshot: res.data.market_snapshot,
@@ -544,17 +648,39 @@ export default function AIChat() {
                     </div>
 
                     {/* Sources and snapshot toggler for Bot responses */}
-                    {!isUser && m.sources && (
+                    {!isUser && (
                       <div className="px-2 flex items-center justify-between text-[9px] text-slate-500 font-semibold gap-4">
-                        <div className="flex items-center gap-1.5">
-                          <Globe className="h-3 w-3 text-slate-600" />
-                          <span>Sources: {m.sources.market_data} | {m.sources.news}</span>
+                        <div className="flex items-center gap-3">
+                          {m.sources && (
+                            <div className="flex items-center gap-1.5">
+                              <Globe className="h-3 w-3 text-slate-600" />
+                              <span>Sources: {m.sources.market_data} | {m.sources.news}</span>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleSpeak(m.content, idx)}
+                            className="text-slate-400 hover:text-emerald-400 flex items-center gap-1 cursor-pointer transition-colors"
+                            title={speakingMessageId === idx ? "Stop speaking" : "Read message aloud"}
+                          >
+                            {speakingMessageId === idx ? (
+                              <>
+                                <VolumeX className="h-3.5 w-3.5 text-emerald-400 animate-pulse" />
+                                <span className="text-emerald-400 font-bold">Mute</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="h-3.5 w-3.5" />
+                                <span>Speak</span>
+                              </>
+                            )}
+                          </button>
                         </div>
                         
                         {m.market_snapshot && (
                           <button
                             onClick={() => toggleSnapshot(idx)}
-                            className="text-emerald-500 hover:text-emerald-400 flex items-center gap-0.5 transition-colors cursor-pointer"
+                             className="text-emerald-500 hover:text-emerald-400 flex items-center gap-0.5 transition-colors cursor-pointer"
                           >
                             <Activity className="h-3 w-3" /> 
                             {expandedSnapshots[idx] ? 'Hide Market Snapshot' : 'Show Market Snapshot'}
@@ -638,7 +764,7 @@ export default function AIChat() {
         </div>
 
         {/* Form area at bottom */}
-        <div className="p-6 border-t border-[#1f2235] bg-[#0c0d15]/30">
+        <div className="p-6 border-t border-[#1f2235] bg-[#0c0d15]/30 flex flex-col">
           
           {/* Suggestions Tray */}
           {messages.length > 0 && (
@@ -655,10 +781,45 @@ export default function AIChat() {
             </div>
           )}
 
+          {/* Attachment Pill */}
+          {attachedFile && (
+            <div className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-[10px] text-emerald-400 font-semibold mb-3 self-start animate-fadeIn w-max">
+              <Paperclip className="h-3.5 w-3.5" />
+              <span className="truncate max-w-[200px]">{attachedFile.name}</span>
+              <button
+                type="button"
+                onClick={() => setAttachedFile(null)}
+                className="p-0.5 rounded-full hover:bg-emerald-500/20 text-emerald-400 transition-colors cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
           <form 
             onSubmit={(e) => { e.preventDefault(); handleSend(input); }}
-            className="flex gap-3 bg-[#0c0d15] border border-[#1f2235] focus-within:border-emerald-500 rounded-2xl p-2.5 transition-colors"
+            className="flex gap-3 bg-[#0c0d15] border border-[#1f2235] focus-within:border-emerald-500 rounded-2xl p-2.5 transition-colors items-center"
           >
+            {/* Hidden File Input */}
+            <input 
+              type="file" 
+              ref={fileInputRef}
+              onChange={handleFileUpload}
+              accept=".txt,.csv,.json,.md,.html,.xml,.js,.ts,.py"
+              className="hidden" 
+            />
+            
+            {/* Paperclip Button */}
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading}
+              className="p-2 rounded-xl text-slate-500 hover:text-emerald-400 hover:bg-[#121420] transition-colors cursor-pointer"
+              title="Attach analysis or text document"
+            >
+              <Paperclip className="h-4.5 w-4.5" />
+            </button>
+
             <input
               type="text"
               placeholder="Ask anything about stocks, watchlists, or portfolio (e.g. 'Compare TCS vs Infosys' or 'Analyze my portfolio')..."

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
-from typing import List
+from typing import List, Optional
 from app.api.deps import get_current_active_user
 from app.core.database import get_db
 from app.models.models import Alert, User, AuditLog
@@ -14,6 +14,7 @@ def get_alerts(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
+    """Retrieve all active/inactive stock alerts for the current user."""
     return db.query(Alert).filter(Alert.user_id == current_user.id).order_by(Alert.created_at.desc()).all()
 
 @router.get("/history")
@@ -42,21 +43,15 @@ def create_alert(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    # Verify alert parameters
-    if alert_in.alert_type in ["PRICE", "PERCENTAGE_CHANGE", "RSI"]:
-        if alert_in.condition_value is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Condition value is required for alert type {alert_in.alert_type}."
-            )
-            
+    """Create a new stock/technical indicator/portfolio alert monitor."""
     alert = Alert(
         user_id=current_user.id,
-        symbol=alert_in.symbol.upper().strip(),
+        stock_symbol=alert_in.stock_symbol.upper().strip(),
         alert_type=alert_in.alert_type,
-        condition_value=alert_in.condition_value,
-        condition_direction=alert_in.condition_direction or "ABOVE",
-        is_active=True
+        condition=alert_in.condition or "ABOVE",
+        target_value=alert_in.target_value,
+        is_active=True,
+        is_triggered=False
     )
     db.add(alert)
     db.commit()
@@ -65,7 +60,46 @@ def create_alert(
     log = AuditLog(
         user_id=current_user.id,
         action="ALERT_CREATE",
-        details=f"Created alert #{alert.id} for {alert.symbol}: {alert.alert_type} {alert.condition_direction} {alert.condition_value}"
+        details=f"Created alert #{alert.id} for {alert.stock_symbol}: {alert.alert_type} {alert.condition} {alert.target_value}"
+    )
+    db.add(log)
+    db.commit()
+    
+    return alert
+
+@router.put("/{alert_id}", response_model=AlertOut)
+def update_alert(
+    alert_id: int,
+    alert_in: AlertCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    """Update alert monitoring details by ID."""
+    alert = db.query(Alert).filter(
+        Alert.id == alert_id, Alert.user_id == current_user.id
+    ).first()
+    
+    if not alert:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Alert not found"
+        )
+        
+    alert.stock_symbol = alert_in.stock_symbol.upper().strip()
+    alert.alert_type = alert_in.alert_type
+    alert.condition = alert_in.condition
+    alert.target_value = alert_in.target_value
+    alert.is_active = True # reactivate alert upon modification
+    alert.is_triggered = False
+    
+    db.add(alert)
+    db.commit()
+    db.refresh(alert)
+    
+    log = AuditLog(
+        user_id=current_user.id,
+        action="ALERT_UPDATE",
+        details=f"Updated alert #{alert.id} for {alert.stock_symbol}: {alert.alert_type} {alert.condition} {alert.target_value}"
     )
     db.add(log)
     db.commit()
@@ -87,6 +121,7 @@ def delete_alert(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
+    """Delete a stock alert monitor by ID."""
     alert = db.query(Alert).filter(
         Alert.id == alert_id, Alert.user_id == current_user.id
     ).first()

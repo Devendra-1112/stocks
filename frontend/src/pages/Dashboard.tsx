@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import api from '../services/api';
 import { TrendingUp, TrendingDown, RefreshCw, AlertTriangle } from 'lucide-react';
 
@@ -31,6 +32,7 @@ interface StockData {
 }
 
 export default function Dashboard() {
+  const navigate = useNavigate();
   const [indices, setIndices] = useState<IndexData[]>([]);
   const [stocks, setStocks] = useState<StockData[]>([]);
   const [refreshInterval, setRefreshInterval] = useState<number>(10000);
@@ -149,11 +151,17 @@ export default function Dashboard() {
       {/* Header Info */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#1f2235]/40 pb-4">
         <div>
-          <h2 className="text-xl font-black text-slate-100 tracking-tight flex items-center gap-2">
-            Live Market Feed
-          </h2>
+          <div className="flex items-center gap-3">
+            <h2 className="text-xl font-black text-slate-100 tracking-tight flex items-center gap-2">
+              Live Market Feed
+            </h2>
+            <span className="px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold rounded-full flex items-center gap-1.5">
+              <span className="w-2 h-2 bg-emerald-400 rounded-full animate-pulse" />
+              Database Synchronized (Offline Ready)
+            </span>
+          </div>
           <p className="text-slate-400 text-xs mt-1">
-            Curated major indices and top 20 leading stocks. Updating live.
+            Curated major indices and top 20 leading stocks stored in local database. Updating live.
           </p>
         </div>
         
@@ -272,7 +280,8 @@ export default function Dashboard() {
                   return (
                     <tr 
                       key={stock.symbol}
-                      className={`border-b border-[#1f2235]/40 hover:bg-[#1a1c2d]/30 transition-all duration-300 ${
+                      onClick={() => navigate(`/stocks/${stock.symbol}`)}
+                      className={`border-b border-[#1f2235]/40 hover:bg-violet-950/20 cursor-pointer transition-all duration-300 ${
                         isFlashed === 'up' 
                           ? 'flash-up' 
                           : isFlashed === 'down' 

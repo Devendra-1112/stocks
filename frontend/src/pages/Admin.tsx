@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import { 
   ShieldAlert, 
@@ -9,7 +10,11 @@ import {
   Database,
   Search,
   RefreshCw,
-  Clock
+  Clock,
+  ExternalLink,
+  Key,
+  CheckCircle,
+  XCircle
 } from 'lucide-react';
 
 interface SystemStats {
@@ -19,11 +24,6 @@ interface SystemStats {
   active_alerts: number;
   holdings: number;
   system_health: string;
-  api_usage: {
-    yfinance_calls: number;
-    ai_api_calls: number;
-    news_calls: number;
-  };
   logs: {
     id: number;
     user_id: number;
@@ -34,11 +34,14 @@ interface SystemStats {
 }
 
 export default function Admin() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [stats, setStats] = useState<SystemStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [kiteStatus, setKiteStatus] = useState<{ authenticated: boolean; msg: string } | null>(null);
+  const [kiteLoading, setKiteLoading] = useState(false);
 
   const fetchStats = async () => {
     try {
@@ -50,6 +53,16 @@ export default function Admin() {
       console.error(err);
       setError("Unauthorized access or API server connection error.");
       setLoading(false);
+    }
+  };
+
+  const fetchKiteStatus = async () => {
+    try {
+      const res = await api.get('/kite/status');
+      setKiteStatus(res.data);
+    } catch (err) {
+      console.error("Error fetching Kite status:", err);
+      setKiteStatus({ authenticated: false, msg: "Failed to fetch session status." });
     }
   };
 
@@ -69,9 +82,36 @@ export default function Admin() {
     }
   };
 
+  const handleKiteLogin = async () => {
+    try {
+      setKiteLoading(true);
+      const redirectUri = window.location.origin + '/admin';
+      const res = await api.get(`/kite/login?redirect_uri=${encodeURIComponent(redirectUri)}`);
+      if (res.data && res.data.login_url) {
+        window.location.href = res.data.login_url;
+      } else {
+        setError("Could not retrieve Zerodha login URL from server.");
+      }
+    } catch (err: any) {
+      console.error(err);
+      setError(err.response?.data?.detail || "Failed to initiate Zerodha login.");
+    } finally {
+      setKiteLoading(false);
+    }
+  };
 
   useEffect(() => {
     fetchStats();
+    fetchKiteStatus();
+
+    const authStatus = searchParams.get('kite_auth');
+    if (authStatus === 'success') {
+      setSyncMessage("Zerodha Kite connected successfully!");
+      setSearchParams({}, { replace: true });
+    } else if (authStatus === 'failed') {
+      setError("Zerodha Kite authentication failed. Please try again.");
+      setSearchParams({}, { replace: true });
+    }
   }, []);
 
   if (loading) {
@@ -200,64 +240,59 @@ export default function Admin() {
           </div>
         </div>
 
-        {/* API Usage Panel */}
-        <div className="glass p-5 rounded-2xl space-y-4">
-          <div className="border-b border-[#1f2235] pb-3">
-            <h4 className="font-bold text-xs text-slate-200 uppercase tracking-wider">Third-Party API Counters</h4>
-          </div>
-          
-          <div className="space-y-4 text-xs">
-            <div className="space-y-1">
-              <div className="flex justify-between font-semibold">
-                <span className="text-slate-400">Yahoo Finance (yfinance)</span>
-                <span className="text-slate-200">{stats?.api_usage.yfinance_calls} / 5,000</span>
-              </div>
-              <div className="h-1.5 bg-slate-950 rounded-full overflow-hidden">
-                <div className="h-full bg-emerald-500" style={{ width: `${(stats?.api_usage.yfinance_calls ?? 0) / 5000 * 100}%` }} />
-              </div>
-            </div>
 
-            <div className="space-y-1">
-              <div className="flex justify-between font-semibold">
-                <span className="text-slate-400">Gemini/OpenAI AI API</span>
-                <span className="text-slate-200">{stats?.api_usage.ai_api_calls} / 1,000</span>
-              </div>
-              <div className="h-1.5 bg-slate-950 rounded-full overflow-hidden">
-                <div className="h-full bg-blue-500" style={{ width: `${(stats?.api_usage.ai_api_calls ?? 0) / 1000 * 100}%` }} />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex justify-between font-semibold">
-                <span className="text-slate-400">News API (NewsAPI/Finnhub)</span>
-                <span className="text-slate-200">{stats?.api_usage.news_calls} / 2,000</span>
-              </div>
-              <div className="h-1.5 bg-slate-950 rounded-full overflow-hidden">
-                <div className="h-full bg-violet-500" style={{ width: `${(stats?.api_usage.news_calls ?? 0) / 2000 * 100}%` }} />
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-[#0c0d15]/50 border border-[#1f2235] p-3 rounded-xl text-[10px] text-slate-500 leading-normal flex items-start gap-1.5 mt-6">
-            <ShieldAlert className="h-4.5 w-4.5 text-blue-400 flex-shrink-0" />
-            <span>Sandbox Mode restricts actual API billing calls, serving simulated caches where environment variables are missing.</span>
-          </div>
-        </div>
 
         {/* Zerodha Control */}
         <div className="glass p-5 rounded-2xl space-y-4">
-          <div className="border-b border-[#1f2235] pb-3">
+          <div className="border-b border-[#1f2235] pb-3 flex justify-between items-center">
             <h4 className="font-bold text-xs text-slate-200 uppercase tracking-wider">Zerodha Kite Connect</h4>
+            {kiteStatus && (
+              <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase flex items-center gap-1 ${
+                kiteStatus.authenticated 
+                  ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' 
+                  : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
+              }`}>
+                {kiteStatus.authenticated ? (
+                  <>
+                    <CheckCircle className="h-3 w-3" /> Connected
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="h-3 w-3" /> Disconnected
+                  </>
+                )}
+              </span>
+            )}
           </div>
           
           <div className="space-y-4 text-xs">
-            <button 
-              onClick={handleSync}
-              disabled={syncing}
-              className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-500 hover:bg-emerald-600 disabled:bg-emerald-500/50 text-slate-950 font-black rounded-xl cursor-pointer transition-all"
-            >
-              {syncing ? 'Syncing...' : 'Sync Instruments Master'}
-            </button>
+            {kiteStatus && (
+              <p className="text-[11px] text-slate-400 leading-normal">
+                {kiteStatus.msg}
+              </p>
+            )}
+
+            {!kiteStatus?.authenticated ? (
+              <button 
+                onClick={handleKiteLogin}
+                disabled={kiteLoading}
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-600/50 text-white font-black rounded-xl cursor-pointer transition-all shadow-lg shadow-blue-950/20"
+              >
+                <Key className="h-4 w-4" />
+                {kiteLoading ? 'Connecting...' : 'Connect Zerodha Account'}
+                <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <button 
+                onClick={handleSync}
+                disabled={syncing}
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-500 hover:bg-emerald-600 disabled:bg-emerald-500/50 text-slate-950 font-black rounded-xl cursor-pointer transition-all shadow-lg shadow-emerald-950/20"
+              >
+                <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? 'Syncing...' : 'Sync Instruments Master'}
+              </button>
+            )}
+
             {syncMessage && (
               <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-xl text-[10px] leading-normal font-semibold">
                 {syncMessage}

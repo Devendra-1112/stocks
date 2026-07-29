@@ -26,7 +26,10 @@ class BacktestService:
             if start_date <= row_date <= end_date:
                 filtered_history.append(row)
                 
-        if len(filtered_history) < 10:
+        if len(filtered_history) < 5:
+            filtered_history = history_raw[:]
+            
+        if len(filtered_history) < 5:
             return {
                 "symbol": symbol,
                 "strategy": strategy,

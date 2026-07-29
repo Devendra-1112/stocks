@@ -86,6 +86,8 @@ class HoldingOut(HoldingBase):
     cost_basis: Optional[float] = None
     gain_loss: Optional[float] = None
     gain_loss_percent: Optional[float] = None
+    sector: Optional[str] = None
+    industry: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -109,10 +111,10 @@ class PortfolioSummary(BaseModel):
 
 # --- Alert Schemas ---
 class AlertBase(BaseModel):
-    symbol: str
-    alert_type: str # PRICE, PERCENTAGE_CHANGE, RSI, MACD, GOLDEN_CROSS, DEATH_CROSS
-    condition_value: Optional[float] = None
-    condition_direction: Optional[str] = None # ABOVE, BELOW, CROSSES
+    stock_symbol: str
+    alert_type: str
+    condition: Optional[str] = None
+    target_value: Optional[float] = None
 
 class AlertCreate(AlertBase):
     pass
@@ -121,12 +123,38 @@ class AlertOut(AlertBase):
     id: int
     user_id: int
     is_active: bool
+    is_triggered: bool
     created_at: datetime
     triggered_at: Optional[datetime] = None
-    last_checked_value: Optional[float] = None
 
     class Config:
         from_attributes = True
+
+# --- Notification Schemas ---
+class NotificationOut(BaseModel):
+    id: int
+    user_id: int
+    title: str
+    message: str
+    type: str # SECURITY, STOCK_ALERT, PORTFOLIO, MARKET, AI
+    priority: str
+    is_read: bool
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class NotificationUpdate(BaseModel):
+    is_read: Optional[bool] = None
+
+# --- Password Reset Schemas ---
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+class ResetPasswordRequest(BaseModel):
+    email: EmailStr
+    code: str
+    new_password: str
 
 # --- News Bookmarks ---
 class NewsBookmarkBase(BaseModel):
@@ -247,3 +275,5 @@ class ChatSessionOut(ChatSessionBase):
 class ChatRequest(BaseModel):
     prompt: str
     session_id: Optional[int] = None
+    file_content: Optional[str] = None
+    file_name: Optional[str] = None

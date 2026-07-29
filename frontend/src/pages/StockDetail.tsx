@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { createChart, ColorType, CandlestickSeries, LineSeries } from 'lightweight-charts';
-import type { IChartApi } from 'lightweight-charts';
+import type { IChartApi, Time } from 'lightweight-charts';
 import api from '../services/api';
 import { 
   Sparkles, 
@@ -53,15 +53,17 @@ interface AIAnalysis {
   strengths: string[];
   weaknesses: string[];
   technical_trend: string;
-  support_levels: number[];
-  resistance_levels: number[];
+  support_levels: (number | { level: number; indicator?: string })[];
+  resistance_levels: (number | { level: number; indicator?: string })[];
   news_summary: string;
   risk_analysis: string;
   industry_comparison: string;
   bullish_factors: string[];
   bearish_factors: string[];
   confidence_score: number;
-  educational_concept: string;
+  educational_concept: string | { indicator: string; explanation: string };
+  best_entry_time?: string;
+  avoid_entry_conditions?: string;
 }
 
 const SUPPORTED_INDIAN_KEYWORDS = ["RELIANCE", "TCS", "INFY", "SBIN", "ITC", "HDFCBANK", "ICICIBANK", "TATAMOTORS", "ADANIENT", "WIPRO"];
@@ -89,8 +91,15 @@ export default function StockDetail() {
   const [alertDir, setAlertDir] = useState('ABOVE');
   const [alertMsg, setAlertMsg] = useState<string | null>(null);
 
+  // Timeframe / Period selector
+  const [period, setPeriod] = useState('1mo');
+  const [interval, setInterval] = useState('1d');
+  const [customChartData, setCustomChartData] = useState<ChartPoint[] | null>(null);
+  const [chartLoading, setChartLoading] = useState(false);
+
   const chartContainerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
+  const chartPoints = customChartData || stockData?.historical_chart || [];
 
   const isQueryValid = (sym: string): boolean => {
     const s = sym.toUpperCase().replace(".NS", "").replace(".BO", "");
@@ -135,9 +144,28 @@ export default function StockDetail() {
     }
   };
 
+  const handleTimeframeChange = async (newPeriod: string, newInterval: string) => {
+    setPeriod(newPeriod);
+    setInterval(newInterval);
+    setChartLoading(true);
+    try {
+      const res = await api.get(`/stocks/${symbolParam}/chart`, {
+        params: { period: newPeriod, interval: newInterval }
+      });
+      setCustomChartData(res.data);
+    } catch (err) {
+      console.error("Failed to fetch custom chart data:", err);
+    } finally {
+      setChartLoading(false);
+    }
+  };
+
   useEffect(() => {
     fetchStockData();
     setAiReport(null);
+    setPeriod('1mo');
+    setInterval('1d');
+    setCustomChartData(null);
   }, [symbolParam]);
 
   useEffect(() => {
@@ -147,10 +175,17 @@ export default function StockDetail() {
   }, [activeTab, symbolParam, error]);
 
   useEffect(() => {
-    if (!chartContainerRef.current || !stockData || loading || activeTab !== 'chart' || error) return;
+    if (!chartContainerRef.current || !stockData || loading || chartLoading || activeTab !== 'chart' || error) return;
     
     chartContainerRef.current.innerHTML = '';
     
+    const parseChartTime = (timeStr: string): Time => {
+      if (timeStr.includes(' ') || timeStr.includes(':')) {
+        return Math.floor(new Date(timeStr).getTime() / 1000) as Time;
+      }
+      return timeStr as Time;
+    };
+
     const chart = createChart(chartContainerRef.current, {
       layout: {
         background: { type: ColorType.Solid, color: '#121420' },
@@ -175,8 +210,8 @@ export default function StockDetail() {
       wickDownColor: '#ef4444',
     });
 
-    const candleData = stockData.historical_chart.map(p => ({
-      time: p.time,
+    const candleData = chartPoints.map(p => ({
+      time: parseChartTime(p.time),
       open: p.open,
       high: p.high,
       low: p.low,
@@ -186,13 +221,13 @@ export default function StockDetail() {
 
     if (showEMA50) {
       const ema50Series = chart.addSeries(LineSeries, { color: '#3b82f6', lineWidth: 2, title: 'EMA 50' });
-      const ema50Data = stockData.historical_chart.map(p => ({ time: p.time, value: p.ema50 }));
+      const ema50Data = chartPoints.map(p => ({ time: parseChartTime(p.time), value: p.ema50 }));
       ema50Series.setData(ema50Data);
     }
 
     if (showEMA200) {
       const ema200Series = chart.addSeries(LineSeries, { color: '#f59e0b', lineWidth: 2, title: 'EMA 200' });
-      const ema200Data = stockData.historical_chart.map(p => ({ time: p.time, value: p.ema200 }));
+      const ema200Data = chartPoints.map(p => ({ time: parseChartTime(p.time), value: p.ema200 }));
       ema200Series.setData(ema200Data);
     }
 
@@ -200,8 +235,8 @@ export default function StockDetail() {
       const bbHighSeries = chart.addSeries(LineSeries, { color: 'rgba(139, 92, 246, 0.5)', lineWidth: 1, title: 'BB Upper' });
       const bbLowSeries = chart.addSeries(LineSeries, { color: 'rgba(139, 92, 246, 0.5)', lineWidth: 1, title: 'BB Lower' });
       
-      const bbHighData = stockData.historical_chart.map(p => ({ time: p.time, value: p.bb_high }));
-      const bbLowData = stockData.historical_chart.map(p => ({ time: p.time, value: p.bb_low }));
+      const bbHighData = chartPoints.map(p => ({ time: parseChartTime(p.time), value: p.bb_high }));
+      const bbLowData = chartPoints.map(p => ({ time: parseChartTime(p.time), value: p.bb_low }));
       
       bbHighSeries.setData(bbHighData);
       bbLowSeries.setData(bbLowData);
@@ -209,7 +244,7 @@ export default function StockDetail() {
 
     if (showSupertrend) {
       const trendSeries = chart.addSeries(LineSeries, { color: '#ec4899', lineWidth: 2, title: 'Supertrend' });
-      const trendData = stockData.historical_chart.map(p => ({ time: p.time, value: p.supertrend }));
+      const trendData = chartPoints.map(p => ({ time: parseChartTime(p.time), value: p.supertrend }));
       trendSeries.setData(trendData);
     }
 
@@ -226,7 +261,7 @@ export default function StockDetail() {
       window.removeEventListener('resize', handleResize);
       chart.remove();
     };
-  }, [stockData, loading, activeTab, showEMA50, showEMA200, showBands, showSupertrend, error]);
+  }, [stockData, chartPoints, loading, chartLoading, activeTab, showEMA50, showEMA200, showBands, showSupertrend, error]);
 
   const handleCreateAlert = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -282,10 +317,14 @@ export default function StockDetail() {
       {/* Ticker Header Cards */}
       <div className="glass p-6 rounded-2xl flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
         <div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span className="text-2xl font-black text-slate-100">{stockData?.symbol}</span>
             <span className="text-xs px-2.5 py-1 bg-slate-900 border border-[#1f2235] text-slate-400 font-semibold rounded-lg">
               {stockData?.sector} • {stockData?.industry}
+            </span>
+            <span className="px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold rounded-full flex items-center gap-1.5">
+              <span className="w-2 h-2 bg-emerald-400 rounded-full animate-pulse" />
+              Offline Database Synchronized
             </span>
           </div>
           <h2 className="text-slate-400 text-xs font-semibold mt-1">{stockData?.name}</h2>
@@ -394,7 +433,49 @@ export default function StockDetail() {
               </button>
             </div>
             
-            <div ref={chartContainerRef} className="rounded-xl overflow-hidden" />
+            <div ref={chartContainerRef} className="rounded-xl overflow-hidden relative" style={{ minHeight: '400px' }}>
+              {chartLoading && (
+                <div className="absolute inset-0 bg-[#121420]/80 flex flex-col items-center justify-center space-y-2 z-10">
+                  <div className="w-8 h-8 border-3 border-violet-500/20 border-t-violet-500 rounded-full animate-spin"></div>
+                  <span className="text-[10px] text-slate-400 font-semibold tracking-wider uppercase animate-pulse">Loading Chart...</span>
+                </div>
+              )}
+            </div>
+
+            {/* Timeframe Selector */}
+            <div className="flex flex-wrap items-center justify-between gap-3 mt-4 pt-3 border-t border-[#1f2235]">
+              <span className="text-xs font-bold text-slate-400 flex items-center gap-1">
+                Timeframe:
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { label: "1 Min", period: "1d", interval: "1m" },
+                  { label: "5 Min", period: "5d", interval: "5m" },
+                  { label: "15 Min", period: "5d", interval: "15m" },
+                  { label: "30 Min", period: "5d", interval: "30m" },
+                  { label: "1 Hour", period: "1mo", interval: "1h" },
+                  { label: "Daily", period: "3mo", interval: "1d" },
+                  { label: "Weekly", period: "1y", interval: "1wk" },
+                  { label: "Monthly", period: "max", interval: "1mo" }
+                ].map((tf) => {
+                  const isSelected = period === tf.period && interval === tf.interval;
+                  return (
+                    <button
+                      key={tf.label}
+                      type="button"
+                      onClick={() => handleTimeframeChange(tf.period, tf.interval)}
+                      className={`px-3 py-1 text-[10px] font-bold rounded-lg transition-colors border ${
+                        isSelected 
+                          ? 'bg-violet-500/20 text-violet-400 border-violet-500/30' 
+                          : 'bg-slate-900 border-[#1f2235] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {tf.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
           <div className="glass p-5 rounded-2xl flex flex-col justify-between">
@@ -450,14 +531,22 @@ export default function StockDetail() {
                   <div className="glass p-5 rounded-2xl bg-emerald-500/5">
                     <span className="font-bold text-xs text-emerald-400 block mb-3 uppercase tracking-wider">Strategic Strengths</span>
                     <ul className="space-y-2 list-disc list-inside text-xs text-slate-300">
-                      {aiReport.strengths.map((s, idx) => <li key={idx} className="leading-relaxed">{s}</li>)}
+                      {Array.isArray(aiReport.strengths) ? (
+                        aiReport.strengths.map((s, idx) => <li key={idx} className="leading-relaxed">{s}</li>)
+                      ) : (
+                        <li className="leading-relaxed">{aiReport.strengths || 'N/A'}</li>
+                      )}
                     </ul>
                   </div>
 
                   <div className="glass p-5 rounded-2xl bg-red-500/5">
                     <span className="font-bold text-xs text-red-400 block mb-3 uppercase tracking-wider">Strategic Weaknesses</span>
                     <ul className="space-y-2 list-disc list-inside text-xs text-slate-300">
-                      {aiReport.weaknesses.map((w, idx) => <li key={idx} className="leading-relaxed">{w}</li>)}
+                      {Array.isArray(aiReport.weaknesses) ? (
+                        aiReport.weaknesses.map((w, idx) => <li key={idx} className="leading-relaxed">{w}</li>)
+                      ) : (
+                        <li className="leading-relaxed">{aiReport.weaknesses || 'N/A'}</li>
+                      )}
                     </ul>
                   </div>
                 </div>
@@ -469,18 +558,55 @@ export default function StockDetail() {
                   <div className="grid grid-cols-2 gap-6 pt-3 border-t border-[#1f2235]/40 text-xs">
                     <div>
                       <span className="text-slate-400 font-semibold block mb-1">Key Support Zones</span>
-                      <div className="flex gap-2 font-bold text-slate-200">
-                        {aiReport.support_levels.map((s, idx) => <span key={idx} className="bg-slate-900 border border-white/5 py-1 px-2.5 rounded-lg">₹{s}</span>)}
+                      <div className="flex flex-wrap gap-2 font-bold text-slate-200">
+                        {Array.isArray(aiReport.support_levels) ? (
+                          aiReport.support_levels.map((s: any, idx) => {
+                            const val = typeof s === 'object' && s !== null ? s.level : s;
+                            return <span key={idx} className="bg-slate-900 border border-white/5 py-1 px-2.5 rounded-lg">₹{val}</span>;
+                          })
+                        ) : (
+                          <span className="bg-slate-900 border border-white/5 py-1 px-2.5 rounded-lg">₹{aiReport.support_levels}</span>
+                        )}
                       </div>
                     </div>
                     <div>
                       <span className="text-slate-400 font-semibold block mb-1">Key Resistance Zones</span>
-                      <div className="flex gap-2 font-bold text-slate-200">
-                        {aiReport.resistance_levels.map((r, idx) => <span key={idx} className="bg-slate-900 border border-white/5 py-1 px-2.5 rounded-lg">₹{r}</span>)}
+                      <div className="flex flex-wrap gap-2 font-bold text-slate-200">
+                        {Array.isArray(aiReport.resistance_levels) ? (
+                          aiReport.resistance_levels.map((r: any, idx) => {
+                            const val = typeof r === 'object' && r !== null ? r.level : r;
+                            return <span key={idx} className="bg-slate-900 border border-white/5 py-1 px-2.5 rounded-lg">₹{val}</span>;
+                          })
+                        ) : (
+                          <span className="bg-slate-900 border border-white/5 py-1 px-2.5 rounded-lg">₹{aiReport.resistance_levels}</span>
+                        )}
                       </div>
                     </div>
                   </div>
                 </div>
+
+                {/* Entry & Exit Predictions */}
+                {(aiReport.best_entry_time || aiReport.avoid_entry_conditions) && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    {aiReport.best_entry_time && (
+                      <div className="glass p-5 rounded-2xl bg-emerald-500/5 border border-emerald-500/10 space-y-2">
+                        <span className="font-bold text-xs text-emerald-400 block uppercase tracking-wider">Best Time to Enter (Buy)</span>
+                        <p className="text-slate-300 text-xs leading-relaxed">
+                          {aiReport.best_entry_time}
+                        </p>
+                      </div>
+                    )}
+
+                    {aiReport.avoid_entry_conditions && (
+                      <div className="glass p-5 rounded-2xl bg-red-500/5 border border-red-500/10 space-y-2">
+                        <span className="font-bold text-xs text-red-400 block uppercase tracking-wider">Conditions to AVOID Entry</span>
+                        <p className="text-slate-300 text-xs leading-relaxed">
+                          {aiReport.avoid_entry_conditions}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="space-y-6">
@@ -498,12 +624,19 @@ export default function StockDetail() {
                 <div className="glass p-5 rounded-2xl bg-gradient-to-br from-[#121420] to-emerald-950/20">
                   <span className="font-bold text-xs text-emerald-400 block mb-2">SEBI Compliant Capsule</span>
                   <p className="text-slate-400 text-xs leading-relaxed italic">
-                    "{aiReport.educational_concept}"
+                    {typeof aiReport.educational_concept === 'object' && aiReport.educational_concept !== null ? (
+                      <span>
+                        <strong>{aiReport.educational_concept.indicator}: </strong>
+                        {aiReport.educational_concept.explanation}
+                      </span>
+                    ) : (
+                      `"${aiReport.educational_concept}"`
+                    )}
                   </p>
                 </div>
 
                 <div className="p-4 bg-slate-950/40 border border-[#1f2235] rounded-2xl text-[10px] text-slate-500 leading-relaxed italic">
-                  <b>Disclaimer:</b> Antigravity AI stock summaries are strictly for educational analyses. We never guarantee target prices, and this is not SEBI certified financial advice.
+                  <b>Disclaimer:</b> AI stock summaries are strictly for educational analyses. We never guarantee target prices, and this is not SEBI certified financial advice.
                 </div>
               </div>
             </div>

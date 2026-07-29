@@ -8,16 +8,20 @@ import {
   Check, 
   Plus,
   Clock,
-  Volume2
+  Volume2,
+  TrendingUp,
+  Sliders,
+  DollarSign
 } from 'lucide-react';
 
 interface ActiveAlert {
   id: number;
-  symbol: string;
+  stock_symbol: string;
   alert_type: string;
-  condition_value: number;
-  condition_direction: string;
+  condition: string;
+  target_value: number;
   is_active: boolean;
+  is_triggered: boolean;
   created_at: string;
 }
 
@@ -26,6 +30,35 @@ interface AlertLog {
   timestamp: string;
   details: string;
 }
+
+const ALERT_TYPES = [
+  { group: 'Price & Change', items: [
+    { value: 'TARGET_PRICE_ABOVE', name: 'Target Price Above' },
+    { value: 'TARGET_PRICE_BELOW', name: 'Target Price Below' },
+    { value: 'PERCENTAGE_GAIN', name: 'Daily Change Gain %' },
+    { value: 'PERCENTAGE_LOSS', name: 'Daily Change Loss %' },
+    { value: '52W_HIGH', name: '52 Week High' },
+    { value: '52W_LOW', name: '52 Week Low' }
+  ]},
+  { group: 'Technical Indicators', items: [
+    { value: 'RSI_ABOVE', name: 'RSI Above' },
+    { value: 'RSI_BELOW', name: 'RSI Below' },
+    { value: 'MACD_CROSSOVER', name: 'MACD Crossover' },
+    { value: 'EMA_CROSSOVER', name: 'EMA Crossover' },
+    { value: 'SMA_CROSSOVER', name: 'SMA Crossover' },
+    { value: 'SUPERTREND', name: 'Supertrend Boundary' },
+    { value: 'VOLUME_SPIKE', name: 'Volume Spike' },
+    { value: 'SUPPORT_BREAK', name: 'Support Break' },
+    { value: 'RESISTANCE_BREAK', name: 'Resistance Break' }
+  ]},
+  { group: 'Portfolio Monitoring', items: [
+    { value: 'PORTFOLIO_TARGET', name: 'Portfolio Value Target' },
+    { value: 'PORTFOLIO_GAIN', name: 'Portfolio Gain %' },
+    { value: 'PORTFOLIO_LOSS', name: 'Portfolio Loss %' },
+    { value: 'PORTFOLIO_MOVEMENT', name: 'Large Daily Movement' },
+    { value: 'PORTFOLIO_ALLOCATION', name: 'Asset Allocation Change' }
+  ]}
+];
 
 export default function Alerts() {
   const [activeAlerts, setActiveAlerts] = useState<ActiveAlert[]>([]);
@@ -36,7 +69,7 @@ export default function Alerts() {
 
   // Form states
   const [symbol, setSymbol] = useState('');
-  const [alertType, setAlertType] = useState('PRICE');
+  const [alertType, setAlertType] = useState('TARGET_PRICE_ABOVE');
   const [targetVal, setTargetVal] = useState('');
   const [direction, setDirection] = useState('ABOVE');
 
@@ -62,19 +95,22 @@ export default function Alerts() {
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!symbol || !targetVal) return;
+    if (!symbol) return;
+    
+    // Some alerts like 52W High/Low or MACD crossover might not require a target value input
+    const parsedTarget = targetVal ? parseFloat(targetVal) : 0.0;
     
     try {
       await api.post('/alerts', {
-        symbol: symbol.toUpperCase().trim(),
+        stock_symbol: symbol.toUpperCase().trim(),
         alert_type: alertType,
-        condition_value: parseFloat(targetVal),
-        condition_direction: direction
+        condition: direction,
+        target_value: parsedTarget
       });
       
       setSymbol('');
       setTargetVal('');
-      setSuccess("Alert registered!");
+      setSuccess("Alert monitor rule activated!");
       fetchAlertsData();
       setTimeout(() => setSuccess(null), 3000);
     } catch (err) {
@@ -86,7 +122,7 @@ export default function Alerts() {
     try {
       await api.delete(`/alerts/${id}`);
       fetchAlertsData();
-      setSuccess("Alert deleted.");
+      setSuccess("Alert monitor deleted.");
       setTimeout(() => setSuccess(null), 3000);
     } catch (err) {
       setError("Failed to delete alert.");
@@ -115,6 +151,16 @@ export default function Alerts() {
     );
   }
 
+  // Pre-fill inputs on alert type change
+  const handleAlertTypeChange = (val: string) => {
+    setAlertType(val);
+    if (val.startsWith('PORTFOLIO_')) {
+      setSymbol('PORTFOLIO');
+    } else if (val === '52W_HIGH' || val === '52W_LOW') {
+      setTargetVal('0');
+    }
+  };
+
   return (
     <div className="space-y-6 font-sans">
       
@@ -135,82 +181,65 @@ export default function Alerts() {
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         
         {/* Creator panel */}
-        <div className="glass p-6 rounded-2xl h-fit">
+        <div className="glass p-6 rounded-2xl h-fit border border-[#1f2235] bg-[#121420]">
           <div className="flex items-center gap-2 text-emerald-400 mb-4 border-b border-[#1f2235]/40 pb-3">
             <Plus className="h-5 w-5" />
             <h3 className="font-bold text-slate-200">Configure Trigger Rule</h3>
           </div>
 
-          <form onSubmit={handleCreate} className="space-y-4 text-xs">
-            <div className="space-y-1">
-              <label className="text-slate-400 font-semibold block">Symbol</label>
+          <form onSubmit={handleCreate} className="space-y-4 text-xs text-left">
+            <div className="space-y-1.5">
+              <label className="text-slate-400 font-semibold block">Symbol / Asset Type</label>
               <input
                 type="text"
                 required
                 className="w-full bg-[#0c0d15] border border-[#1f2235] focus:border-emerald-500 rounded-xl py-3 px-4 text-slate-200 outline-none uppercase font-bold"
-                placeholder="e.g. AAPL"
+                placeholder="e.g. RELIANCE, NIFTY, PORTFOLIO"
                 value={symbol}
                 onChange={(e) => setSymbol(e.target.value)}
               />
+              <span className="text-[10px] text-slate-500 block leading-normal">
+                Use index names (<strong>NIFTY</strong>, <strong>SENSEX</strong>) or <strong>PORTFOLIO</strong> for overall status triggers.
+              </span>
             </div>
 
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <label className="text-slate-400 font-semibold block">Condition Type</label>
               <select
-                className="w-full bg-[#0c0d15] border border-[#1f2235] focus:border-emerald-500 rounded-xl py-3 px-4 text-slate-300 outline-none animate-fade-in"
+                className="w-full bg-[#0c0d15] border border-[#1f2235] focus:border-emerald-500 rounded-xl py-3 px-4 text-slate-300 outline-none"
                 value={alertType}
-                onChange={(e) => {
-                  setAlertType(e.target.value);
-                  if (e.target.value === 'MACD') {
-                    setDirection('BULLISH_CROSS');
-                  } else {
-                    setDirection('ABOVE');
-                  }
-                }}
+                onChange={(e) => handleAlertTypeChange(e.target.value)}
               >
-                <option value="PRICE">Price Trigger</option>
-                <option value="STOP_LOSS">Stop Loss</option>
-                <option value="PERCENTAGE_CHANGE">Daily Change %</option>
-                <option value="RSI">RSI Technical indicator</option>
-                <option value="MACD">MACD Crossover</option>
-                <option value="GOLDEN_CROSS">Golden Cross (SMA 50/200)</option>
-                <option value="DEATH_CROSS">Death Cross (SMA 50/200)</option>
-                <option value="EMA_CROSS">EMA Cross (50)</option>
-                <option value="VOLUME_SPIKE">Volume Spike</option>
-                <option value="BREAKOUT">Bollinger Bands Breakout</option>
-                <option value="SUPPORT">Support proximity (1.5%)</option>
-                <option value="RESISTANCE">Resistance proximity (1.5%)</option>
+                {ALERT_TYPES.map(g => (
+                  <optgroup label={g.group} key={g.group}>
+                    {g.items.map(item => (
+                      <option value={item.value} key={item.value}>{item.name}</option>
+                    ))}
+                  </optgroup>
+                ))}
               </select>
             </div>
 
-            <div className="space-y-1">
-              <label className="text-slate-400 font-semibold block">Direction</label>
+            <div className="space-y-1.5">
+              <label className="text-slate-400 font-semibold block">Direction Indicator</label>
               <select
                 className="w-full bg-[#0c0d15] border border-[#1f2235] focus:border-emerald-500 rounded-xl py-3 px-4 text-slate-300 outline-none"
                 value={direction}
                 onChange={(e) => setDirection(e.target.value)}
               >
-                {alertType === 'MACD' || alertType === 'GOLDEN_CROSS' || alertType === 'DEATH_CROSS' ? (
-                  <>
-                    <option value="BULLISH_CROSS">Bullish Crossover</option>
-                    <option value="BEARISH_CROSS">Bearish Crossover</option>
-                  </>
-                ) : (
-                  <>
-                    <option value="ABOVE">Crosses ABOVE</option>
-                    <option value="BELOW">Drops BELOW</option>
-                  </>
-                )}
+                <option value="ABOVE">Crosses ABOVE / Target Reached</option>
+                <option value="BELOW">Drops BELOW / Threshold Breached</option>
+                <option value="CROSSOVER">Crossover (Bullish/Bearish)</option>
               </select>
             </div>
 
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <label className="text-slate-400 font-semibold block">Target Threshold Value</label>
               <input
                 type="number"
                 step="any"
                 required
-                placeholder="e.g. 180.00"
+                placeholder="e.g. 2500.00 or 5.0"
                 className="w-full bg-[#0c0d15] border border-[#1f2235] focus:border-emerald-500 rounded-xl py-3 px-4 text-slate-200 outline-none"
                 value={targetVal}
                 onChange={(e) => setTargetVal(e.target.value)}
@@ -219,7 +248,7 @@ export default function Alerts() {
 
             <button
               type="submit"
-              className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-bold py-3.5 rounded-xl transition-colors duration-300 mt-2"
+              className="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-bold py-3.5 rounded-xl transition-all duration-300 mt-2 shadow-lg shadow-emerald-500/10"
             >
               Activate Trigger Rule
             </button>
@@ -227,7 +256,7 @@ export default function Alerts() {
         </div>
 
         {/* Active triggers list */}
-        <div className="xl:col-span-2 glass rounded-2xl overflow-hidden flex flex-col justify-between">
+        <div className="xl:col-span-2 glass rounded-2xl overflow-hidden flex flex-col justify-between border border-[#1f2235] bg-[#121420]">
           <div>
             <div className="p-5 border-b border-[#1f2235] bg-[#0c0d15]/40 flex justify-between items-center text-xs">
               <span className="font-bold text-slate-200 flex items-center gap-2">
@@ -255,25 +284,31 @@ export default function Alerts() {
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-[#1f2235] text-slate-400 uppercase text-[10px] tracking-wider bg-[#0c0d15]/10">
-                      <th className="p-4 pl-6">Stock</th>
+                      <th className="p-4 pl-6">Asset</th>
                       <th className="p-4">Condition</th>
                       <th className="p-4 text-right">Target Value</th>
-                      <th className="p-4 text-center">Configured At</th>
+                      <th className="p-4 text-center">Status</th>
                       <th className="p-4 text-center">Cancel</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#1f2235]/40">
                     {activeAlerts.map((a) => (
                       <tr key={a.id} className="hover:bg-[#121420]/30 transition-colors">
-                        <td className="p-4 pl-6 font-bold text-slate-200">{a.symbol}</td>
+                        <td className="p-4 pl-6 font-bold text-slate-200">{a.stock_symbol}</td>
                         <td className="p-4 text-slate-400 font-medium">
-                          {a.alert_type} Cross {a.condition_direction}
+                          {a.alert_type.replace(/_/g, ' ')} ({a.condition})
                         </td>
                         <td className="p-4 text-right text-slate-200 font-bold">
-                          {a.alert_type === 'PRICE' ? '$' : ''}{a.condition_value}
+                          {a.target_value}
                         </td>
-                        <td className="p-4 text-center text-slate-500">
-                          {new Date(a.created_at).toLocaleDateString()}
+                        <td className="p-4 text-center">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            a.is_triggered 
+                              ? 'bg-red-500/15 text-red-400 border border-red-500/25' 
+                              : 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/25'
+                          }`}>
+                            {a.is_triggered ? 'TRIGGERED' : 'ACTIVE'}
+                          </span>
                         </td>
                         <td className="p-4 text-center">
                           <button
@@ -292,14 +327,14 @@ export default function Alerts() {
           </div>
           
           <div className="p-4 bg-[#0c0d15]/30 text-[10px] text-slate-500 border-t border-[#1f2235]">
-            *Notifications route automatically to system audit logs and terminal channels.
+            *Notifications route automatically to system audit logs, email alerts, and real-time dashboard notifications.
           </div>
         </div>
 
       </div>
 
       {/* TRIGGER HISTORY LOG */}
-      <div className="glass p-6 rounded-2xl space-y-4">
+      <div className="glass p-6 rounded-2xl space-y-4 border border-[#1f2235] bg-[#121420] text-left">
         <div className="flex items-center gap-2 text-slate-400 border-b border-[#1f2235]/40 pb-2">
           <Clock className="h-4.5 w-4.5" />
           <h4 className="font-bold text-xs text-slate-200 uppercase tracking-wide">Historical Trigger logs</h4>

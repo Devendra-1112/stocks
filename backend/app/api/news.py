@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
@@ -54,17 +54,42 @@ MOCK_NEWS_ARTICLES = [
     }
 ]
 
+from app.models.models import NewsBookmark, NewsArticle, User
+
 @router.get("")
-def get_latest_news(symbol: Optional[str] = None, current_user = Depends(get_current_active_user)):
-    """Retrieve Indian market news or filter for a specific stock."""
+def get_latest_news(
+    symbol: Optional[str] = Query(None),
+    limit: int = Query(24, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_active_user)
+):
+    """Retrieve Indian market news from local database."""
+    query = db.query(NewsArticle)
+    
     if symbol:
         symbol = symbol.upper().strip()
         if not MarketDataService.is_indian_symbol(symbol):
             raise HTTPException(status_code=400, detail="This platform currently supports only Indian stocks (NSE/BSE).")
-            
-        return MarketDataService.get_news(symbol)
+        query = query.filter((NewsArticle.symbol == symbol) | (NewsArticle.headline.like(f"%{symbol}%")))
         
-    return MarketDataService.get_news(None)
+    db_articles = query.order_by(NewsArticle.published_at.desc()).limit(limit).all()
+    if db_articles:
+        return [
+            {
+                "title": a.headline,
+                "url": a.url,
+                "summary": a.summary,
+                "sentiment": a.sentiment,
+                "sentiment_score": a.sentiment_score,
+                "impact": a.impact,
+                "published_at": a.published_at.isoformat() if a.published_at else "",
+                "source": a.source or "Economic Times",
+                "category": a.category or "markets"
+            }
+            for a in db_articles
+        ]
+        
+    return MarketDataService.get_news(symbol, limit=limit)
 
 @router.get("/bookmarks", response_model=List[NewsBookmarkOut])
 def get_bookmarks(

@@ -22,6 +22,11 @@ INDIAN_STOCK_PROFILES = {
     "LICI": {"name": "Life Insurance Corporation of India", "sector": "Financial Services", "industry": "Life Insurance"},
     "ITC": {"name": "ITC Ltd.", "sector": "Consumer Goods", "industry": "Diversified Conglomerates"},
     "TATAMOTORS": {"name": "Tata Motors Ltd.", "sector": "Automobile", "industry": "Auto Manufacturers"},
+    "TMCV": {"name": "Tata Motors Limited (Commercial)", "sector": "Automobile", "industry": "Auto Manufacturers"},
+    "TMPV": {"name": "Tata Motors Passenger Vehicles Ltd.", "sector": "Automobile", "industry": "Auto Manufacturers"},
+    "BAJAJHIND": {"name": "Bajaj Hindusthan Sugar Ltd.", "sector": "Consumer Goods", "industry": "Sugar"},
+    "TATAGOLD": {"name": "Tata Gold ETF", "sector": "Financial Services", "industry": "Gold ETFs"},
+    "SILVER": {"name": "Aditya Birla Sun Life Silver ETF", "sector": "Commodities", "industry": "Silver ETFs"},
     "WIPRO": {"name": "Wipro Ltd.", "sector": "Technology", "industry": "IT Services"},
     "ADANIENT": {"name": "Adani Enterprises Ltd.", "sector": "Industrials", "industry": "Conglomerates"},
     "AXISBANK": {"name": "Axis Bank Ltd.", "sector": "Financial Services", "industry": "Private Sector Banks"},
@@ -152,13 +157,49 @@ class BaseMarketDataProvider:
     def get_news(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
         raise NotImplementedError
 
+
+SYMBOL_REDIRECTS = {
+    "TATAMOTORS": "TMCV",
+    "BAJAJHINDU": "BAJAJHIND",
+}
+
 class YahooFinanceProvider(BaseMarketDataProvider):
     _fundamentals_cache = {}
     _fundamentals_cache_lock = threading.Lock()
-    FUNDAMENTALS_CACHE_TTL = 3600.0  # 1 hour
+    FUNDAMENTALS_CACHE_TTL = 86400.0  # 24 hours
 
     def __init__(self):
         self.last_response_code = 200
+        self.session = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=150, pool_maxsize=150)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
+        self.session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"})
+
+    _scrape_semaphore = threading.Semaphore(3)
+
+    def _bg_fetch_fundamentals(self, query_sym: str):
+        with self._scrape_semaphore:
+            mcap = 0
+            pe = 0.0
+            try:
+                url = f"https://finance.yahoo.com/quote/{query_sym}"
+                headers = {"Accept-Encoding": "identity"}
+                resp = self.session.get(url, headers=headers, timeout=5)
+                if resp.status_code == 200:
+                    html = resp.text
+                    mcap_match = re.search(r'\\?"marketCap\\?"\s*:\s*\{\s*\\?"raw\\?"\s*:\s*(\d+)', html)
+                    pe_match = re.search(r'\\?"trailingPE\\?"\s*:\s*\{\s*\\?"raw\\?"\s*:\s*([\d\.]+)', html)
+                    if mcap_match:
+                        mcap = int(mcap_match.group(1))
+                    if pe_match:
+                        pe = float(pe_match.group(1))
+                    
+                    with self._fundamentals_cache_lock:
+                        self._fundamentals_cache[query_sym] = ((mcap, pe), time.time())
+                    logger.info(f"Successfully scraped fundamentals in background for {query_sym}: mcap={mcap}, pe={pe}")
+            except Exception as e:
+                logger.error(f"Error fetching fundamentals in background for {query_sym}: {e}")
 
     def _get_fundamentals(self, query_sym: str) -> tuple:
         now = time.time()
@@ -167,42 +208,33 @@ class YahooFinanceProvider(BaseMarketDataProvider):
                 val, timestamp = self._fundamentals_cache[query_sym]
                 if now - timestamp < self.FUNDAMENTALS_CACHE_TTL:
                     return val
+                # Expired: return stale value, trigger background refresh
+                threading.Thread(target=self._bg_fetch_fundamentals, args=(query_sym,), daemon=True).start()
+                return val
 
-        # Cache miss or expired - fetch from Yahoo Finance quote HTML page
-        mcap = 0
-        pe = 0.0
-        try:
-            url = f"https://finance.yahoo.com/quote/{query_sym}"
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-            resp = requests.get(url, headers=headers, timeout=5)
-            if resp.status_code == 200:
-                html = resp.text
-                mcap_match = re.search(r'\\?"marketCap\\?"\s*:\s*\{\s*\\?"raw\\?"\s*:\s*(\d+)', html)
-                pe_match = re.search(r'\\?"trailingPE\\?"\s*:\s*\{\s*\\?"raw\\?"\s*:\s*([\d\.]+)', html)
-                if mcap_match:
-                    mcap = int(mcap_match.group(1))
-                if pe_match:
-                    pe = float(pe_match.group(1))
-                
-                with self._fundamentals_cache_lock:
-                    self._fundamentals_cache[query_sym] = ((mcap, pe), now)
-                return mcap, pe
-        except Exception as e:
-            logger.error(f"Error fetching fundamentals for {query_sym}: {e}")
+        # Cache miss: trigger background fetch and return default placeholder immediately
+        threading.Thread(target=self._bg_fetch_fundamentals, args=(query_sym,), daemon=True).start()
+        return (0, 0.0)
 
-        # On error/failure, cache placeholder/stale data for 60 seconds
-        with self._fundamentals_cache_lock:
-            existing = self._fundamentals_cache.get(query_sym)
-            if existing:
-                self._fundamentals_cache[query_sym] = (existing[0], now - self.FUNDAMENTALS_CACHE_TTL + 60)
-                return existing[0]
-            self._fundamentals_cache[query_sym] = ((0, 0.0), now - self.FUNDAMENTALS_CACHE_TTL + 60)
-            
-        return mcap, pe
 
     def get_stock_profile(self, symbol: str) -> Dict[str, Any]:
         symbol = symbol.upper().strip()
-        base_symbol = symbol.replace(".NS", "").replace(".BO", "")
+        
+        # Apply symbol redirects
+        suffix = ""
+        base_symbol = symbol
+        if symbol.endswith(".NS"):
+            base_symbol = symbol[:-3]
+            suffix = ".NS"
+        elif symbol.endswith(".BO"):
+            base_symbol = symbol[:-3]
+            suffix = ".BO"
+            
+        if base_symbol in SYMBOL_REDIRECTS:
+            base_symbol = SYMBOL_REDIRECTS[base_symbol]
+            symbol = f"{base_symbol}{suffix}"
+        else:
+            base_symbol = symbol.replace(".NS", "").replace(".BO", "")
         
         # Try with .NS suffix first, then raw, then .BO
         suffixes = [".NS", "", ".BO"]
@@ -213,8 +245,7 @@ class YahooFinanceProvider(BaseMarketDataProvider):
             query_sym = f"{base_symbol}{suff}" if suff else base_symbol
             try:
                 url = f"https://query1.finance.yahoo.com/v8/finance/chart/{query_sym}?interval=1d&range=1d"
-                headers = {"User-Agent": "Mozilla/5.0"}
-                resp = requests.get(url, headers=headers, timeout=5)
+                resp = self.session.get(url, timeout=5)
                 if resp.status_code == 200:
                     res_data = resp.json()["chart"]["result"][0]
                     meta = res_data["meta"]
@@ -278,18 +309,30 @@ class YahooFinanceProvider(BaseMarketDataProvider):
         symbol_map = {} # query_symbol -> original_symbol
         for sym in symbols:
             sym_upper = sym.upper().strip()
-            # Skip indices or custom formats already having periods/carats
+            # Apply symbol redirects
+            suffix = ""
+            base_symbol = sym_upper
+            if sym_upper.endswith(".NS"):
+                base_symbol = sym_upper[:-3]
+                suffix = ".NS"
+            elif sym_upper.endswith(".BO"):
+                base_symbol = sym_upper[:-3]
+                suffix = ".BO"
+                
+            if base_symbol in SYMBOL_REDIRECTS:
+                base_symbol = SYMBOL_REDIRECTS[base_symbol]
+                sym_upper = f"{base_symbol}{suffix}"
+                
             query_sym = sym_upper if ("." in sym_upper or "^" in sym_upper) else f"{sym_upper}.NS"
             query_symbols.append(query_sym)
-            symbol_map[query_sym] = sym_upper
+            symbol_map[query_sym] = sym.upper().strip()
             
         results = []
         try:
             # Join symbols with commas
             symbols_str = ",".join(query_symbols)
             url = f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={symbols_str}"
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-            resp = requests.get(url, headers=headers, timeout=6)
+            resp = self.session.get(url, timeout=6)
             
             if resp.status_code == 200:
                 data = resp.json()
@@ -365,7 +408,7 @@ class YahooFinanceProvider(BaseMarketDataProvider):
                 logger.error(f"Error fetching live price individually for {sym}: {e}")
                 return None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(symbols), 15)) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(symbols), 100)) as executor:
             futures = [executor.submit(fetch_one, sym) for sym in symbols]
             for future in concurrent.futures.as_completed(futures):
                 res = future.result()
@@ -375,7 +418,22 @@ class YahooFinanceProvider(BaseMarketDataProvider):
 
     def get_historical_data(self, symbol: str, period: str = "1mo", interval: str = "1d") -> List[Dict[str, Any]]:
         symbol = symbol.upper().strip()
-        base_symbol = symbol.replace(".NS", "").replace(".BO", "")
+        
+        # Apply symbol redirects
+        suffix = ""
+        base_symbol = symbol
+        if symbol.endswith(".NS"):
+            base_symbol = symbol[:-3]
+            suffix = ".NS"
+        elif symbol.endswith(".BO"):
+            base_symbol = symbol[:-3]
+            suffix = ".BO"
+            
+        if base_symbol in SYMBOL_REDIRECTS:
+            base_symbol = SYMBOL_REDIRECTS[base_symbol]
+            symbol = f"{base_symbol}{suffix}"
+        else:
+            base_symbol = symbol.replace(".NS", "").replace(".BO", "")
         
         # Try with .NS suffix first, then raw, then .BO
         suffixes = [".NS", "", ".BO"]
@@ -390,8 +448,7 @@ class YahooFinanceProvider(BaseMarketDataProvider):
                     yahoo_period = "5y"
 
                 url = f"https://query1.finance.yahoo.com/v8/finance/chart/{query_sym}?range={yahoo_period}&interval={interval}"
-                headers = {"User-Agent": "Mozilla/5.0"}
-                resp = requests.get(url, headers=headers, timeout=6)
+                resp = self.session.get(url, timeout=6)
                 if resp.status_code == 200:
                     result = resp.json()["chart"]["result"][0]
                     timestamps = result.get("timestamp")
@@ -430,7 +487,7 @@ class YahooFinanceProvider(BaseMarketDataProvider):
         url = "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms"
         articles = []
         try:
-            resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+            resp = self.session.get(url, timeout=5)
             if resp.status_code == 200:
                 root = ET.fromstring(resp.content)
                 for item in root.findall(".//item")[:10]:
@@ -700,6 +757,9 @@ class FinancialDatasetsProvider(BaseMarketDataProvider):
         return formatted
 
 class KiteConnectProvider(BaseMarketDataProvider):
+    _historical_disabled = False
+    _quotes_disabled = False
+
     def __init__(self, fallback: BaseMarketDataProvider):
         self.fallback = fallback
         self.last_response_code = 200
@@ -709,6 +769,9 @@ class KiteConnectProvider(BaseMarketDataProvider):
         return KiteConnectService.get_client(db)
 
     def get_stock_profile(self, symbol: str) -> Dict[str, Any]:
+        if self._quotes_disabled:
+            return self.fallback.get_stock_profile(symbol)
+
         from app.core.database import SessionLocal
         from app.services.kite_service import KiteConnectService
         
@@ -718,6 +781,10 @@ class KiteConnectProvider(BaseMarketDataProvider):
                 client = self._get_client(db)
             except Exception as auth_err:
                 logger.warning(f"Kite Connect client not available: {auth_err}. Using fallback...")
+                err_msg = str(auth_err).lower()
+                if "not connected" in err_msg or "not authenticated" in err_msg or "unauthorized" in err_msg or "login" in err_msg or "session" in err_msg:
+                    logger.warning("Kite Connect authentication missing. Disabling Kite quotes to reduce DB and network latency.")
+                    KiteConnectProvider._quotes_disabled = True
                 return self.fallback.get_stock_profile(symbol)
 
             token = KiteConnectService.get_token_by_symbol(db, symbol)
@@ -764,11 +831,18 @@ class KiteConnectProvider(BaseMarketDataProvider):
             }
         except Exception as e:
             logger.error(f"Error fetching stock profile from Kite Connect for {symbol}: {e}")
+            err_msg = str(e).lower()
+            if "permission" in err_msg or "privilege" in err_msg or "subscription" in err_msg or "insufficient" in err_msg or "403" in err_msg or "400" in err_msg:
+                logger.warning("Kite Connect quote data is not subscribed/permitted. Bypassing future quote requests to reduce latency.")
+                KiteConnectProvider._quotes_disabled = True
             return self.fallback.get_stock_profile(symbol)
         finally:
             db.close()
 
     def get_live_prices(self, symbols: List[str]) -> List[Dict[str, Any]]:
+        if self._quotes_disabled:
+            return self.fallback.get_live_prices(symbols)
+
         from app.core.database import SessionLocal
         from app.services.kite_service import KiteConnectService
         
@@ -781,6 +855,10 @@ class KiteConnectProvider(BaseMarketDataProvider):
                 client = self._get_client(db)
             except Exception as auth_err:
                 logger.warning(f"Kite Connect client not available: {auth_err}. Using fallback...")
+                err_msg = str(auth_err).lower()
+                if "not connected" in err_msg or "not authenticated" in err_msg or "unauthorized" in err_msg or "login" in err_msg or "session" in err_msg:
+                    logger.warning("Kite Connect authentication missing. Disabling Kite quotes to reduce DB and network latency.")
+                    KiteConnectProvider._quotes_disabled = True
                 return self.fallback.get_live_prices(symbols)
 
             token_map = {}
@@ -833,11 +911,18 @@ class KiteConnectProvider(BaseMarketDataProvider):
             return results
         except Exception as e:
             logger.error(f"Error in batch get_live_prices from Kite Connect: {e}")
+            err_msg = str(e).lower()
+            if "permission" in err_msg or "privilege" in err_msg or "subscription" in err_msg or "insufficient" in err_msg or "403" in err_msg or "400" in err_msg:
+                logger.warning("Kite Connect quote data is not subscribed/permitted. Bypassing future quote requests to reduce latency.")
+                KiteConnectProvider._quotes_disabled = True
             return self.fallback.get_live_prices(symbols)
         finally:
             db.close()
 
     def get_historical_data(self, symbol: str, period: str = "1mo", interval: str = "1d") -> List[Dict[str, Any]]:
+        if self._historical_disabled:
+            return self.fallback.get_historical_data(symbol, period, interval)
+
         from app.core.database import SessionLocal
         from app.services.kite_service import KiteConnectService
         from datetime import datetime, timedelta
@@ -848,6 +933,10 @@ class KiteConnectProvider(BaseMarketDataProvider):
                 client = self._get_client(db)
             except Exception as auth_err:
                 logger.warning(f"Kite Connect client not available: {auth_err}. Using fallback...")
+                err_msg = str(auth_err).lower()
+                if "not connected" in err_msg or "not authenticated" in err_msg or "unauthorized" in err_msg or "login" in err_msg or "session" in err_msg:
+                    logger.warning("Kite Connect authentication missing. Disabling Kite historical queries to reduce DB and network latency.")
+                    KiteConnectProvider._historical_disabled = True
                 return self.fallback.get_historical_data(symbol, period, interval)
 
             token = KiteConnectService.get_token_by_symbol(db, symbol)
@@ -903,6 +992,10 @@ class KiteConnectProvider(BaseMarketDataProvider):
             return data_list
         except Exception as e:
             logger.error(f"Error fetching historical data from Kite Connect for {symbol}: {e}")
+            err_msg = str(e).lower()
+            if "permission" in err_msg or "privilege" in err_msg or "subscription" in err_msg or "insufficient" in err_msg or "403" in err_msg or "400" in err_msg:
+                logger.warning("Kite Connect historical data is not subscribed on this account. Bypassing future historical requests to reduce latency.")
+                KiteConnectProvider._historical_disabled = True
             return self.fallback.get_historical_data(symbol, period, interval)
         finally:
             db.close()

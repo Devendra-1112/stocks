@@ -130,11 +130,17 @@ export default function AllStocks() {
       {/* Header */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
-          <h1 className="text-3xl font-extrabold tracking-tight bg-gradient-to-r from-violet-400 via-indigo-200 to-cyan-400 bg-clip-text text-transparent">
-            Indian Equities Directory
-          </h1>
+          <div className="flex items-center gap-3">
+            <h1 className="text-3xl font-extrabold tracking-tight bg-gradient-to-r from-violet-400 via-indigo-200 to-cyan-400 bg-clip-text text-transparent">
+              Indian Equities Directory
+            </h1>
+            <span className="px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold rounded-full flex items-center gap-1.5">
+              <span className="w-2 h-2 bg-emerald-400 rounded-full animate-pulse" />
+              Offline Database Supported
+            </span>
+          </div>
           <p className="text-slate-400 mt-1">
-            Browse and filter through real-time NSE & BSE stocks
+            Browse and filter through local database synchronized NSE & BSE stocks
           </p>
         </div>
       </div>
@@ -286,7 +292,7 @@ export default function AllStocks() {
               return (
                 <div
                   key={stock.symbol}
-                  onClick={() => navigate(`/watchlist?symbol=${stock.symbol}`)}
+                  onClick={() => navigate(`/stocks/${stock.symbol}`)}
                   className="group bg-gradient-to-b from-slate-900/80 to-slate-950/90 hover:from-slate-900 hover:to-slate-900 border border-slate-850 hover:border-violet-600/40 rounded-2xl p-5 cursor-pointer shadow-lg hover:shadow-violet-950/20 transition-all duration-300 transform hover:-translate-y-0.5 flex flex-col justify-between"
                 >
                   <div className="space-y-3">

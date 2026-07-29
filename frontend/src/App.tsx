@@ -11,6 +11,8 @@ import AIChat from './pages/AIChat';
 import Profile from './pages/Profile';
 import Admin from './pages/Admin';
 import AllStocks from './pages/AllStocks';
+import NewsSection from './pages/NewsSection';
+import NotificationsPage from './pages/NotificationsPage';
 import DashboardLayout from './layouts/DashboardLayout';
 
 function App() {
@@ -46,6 +48,24 @@ function App() {
           element={
             <DashboardLayout>
               <AllStocks />
+            </DashboardLayout>
+          } 
+        />
+
+        <Route 
+          path="/stocks" 
+          element={
+            <DashboardLayout>
+              <TradingTerminal />
+            </DashboardLayout>
+          } 
+        />
+
+        <Route 
+          path="/stocks/:symbol" 
+          element={
+            <DashboardLayout>
+              <TradingTerminal />
             </DashboardLayout>
           } 
         />
@@ -87,10 +107,28 @@ function App() {
         />
 
         <Route 
+          path="/news-section" 
+          element={
+            <DashboardLayout>
+              <NewsSection />
+            </DashboardLayout>
+          } 
+        />
+
+        <Route 
           path="/profile" 
           element={
             <DashboardLayout>
               <Profile />
+            </DashboardLayout>
+          } 
+        />
+
+        <Route 
+          path="/notifications" 
+          element={
+            <DashboardLayout>
+              <NotificationsPage />
             </DashboardLayout>
           } 
         />
@@ -111,17 +149,14 @@ function App() {
   );
 }
 
-// WatchlistWrapper checks if '?symbol=...' is in URL. If yes, it loads the StockDetail chart page. Otherwise it loads the standard Watchlist table.
-// This matches standard TradingView split-pane layout behavior seamlessly!
-import { useSearchParams } from 'react-router-dom';
-import StockDetail from './pages/StockDetail';
+import TradingTerminal from './pages/TradingTerminal';
 
 function WatchlistWrapper() {
   const [searchParams] = useSearchParams();
   const symbol = searchParams.get('symbol');
   
   if (symbol) {
-    return <StockDetail />;
+    return <TradingTerminal />;
   }
   return <Watchlist />;
 }

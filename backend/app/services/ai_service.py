@@ -1,4 +1,6 @@
 import json
+import time
+import threading
 import logging
 import requests
 from typing import Dict, Any, List, Optional
@@ -8,6 +10,9 @@ from app.services.market_data import MarketDataService
 from app.services.market_data_providers import INDIAN_STOCK_PROFILES
 
 logger = logging.getLogger(__name__)
+
+PROVIDER_COOLDOWNS = {}
+PROVIDER_COOLDOWNS_LOCK = threading.Lock()
 
 class AIService:
     @staticmethod
@@ -108,7 +113,11 @@ class AIService:
             raise ValueError("No Gemini API keys configured.")
         
         last_error = None
+        valid_key_tried = False
         for key in keys:
+            if not key or len(key.strip()) < 5:
+                continue
+            valid_key_tried = True
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
                 headers = {"Content-Type": "application/json"}
@@ -122,6 +131,8 @@ class AIService:
                 last_error = str(e)
                 logger.warning(f"Gemini request exception for key (prefix: {key[:8]}): {e}. Trying next key...")
                 
+        if not valid_key_tried:
+            raise RuntimeError("No valid Gemini API keys found in configuration.")
         raise RuntimeError(f"All configured Gemini API keys failed. Last error: {last_error}")
 
     @staticmethod
@@ -133,8 +144,16 @@ class AIService:
     @classmethod
     def _execute_llm_request(cls, system_instruction: str, user_prompt: str, conversation_history: List[Dict[str, str]] = None, json_mode: bool = False) -> str:
         """Route request through Gemini -> Groq -> OpenRouter -> Mistral -> DeepSeek -> Cohere with retry/failover and key rotation."""
+        now = time.time()
+        
         # 1. Gemini
-        if settings.GEMINI_API_KEYS or settings.GEMINI_API_KEY:
+        has_gemini = settings.GEMINI_API_KEYS or settings.GEMINI_API_KEY
+        is_gemini_cooldown = False
+        with PROVIDER_COOLDOWNS_LOCK:
+            if PROVIDER_COOLDOWNS.get("gemini", 0) > now:
+                is_gemini_cooldown = True
+                
+        if has_gemini and not is_gemini_cooldown:
             try:
                 contents = []
                 if conversation_history:
@@ -153,73 +172,95 @@ class AIService:
                     json.loads(res_text)
                 return res_text
             except Exception as e:
-                logger.warning(f"Gemini routing failed: {e}. Trying Groq...")
+                logger.warning(f"Gemini routing failed: {e}. Putting Gemini on 5-minute cooldown. Trying Groq...")
+                with PROVIDER_COOLDOWNS_LOCK:
+                    PROVIDER_COOLDOWNS["gemini"] = time.time() + 300
 
         # 2. Groq
-        groq_keys = cls._split_keys(settings.GROQ_API_KEY)
-        for key in groq_keys:
-            try:
-                headers = {
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json"
-                }
-                messages = [{"role": "system", "content": system_instruction}]
-                if conversation_history:
-                    for msg in conversation_history:
-                        messages.append({"role": msg["role"], "content": msg["content"]})
-                messages.append({"role": "user", "content": user_prompt})
+        is_groq_cooldown = False
+        with PROVIDER_COOLDOWNS_LOCK:
+            if PROVIDER_COOLDOWNS.get("groq", 0) > now:
+                is_groq_cooldown = True
                 
-                payload = {
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": messages,
-                    "temperature": 0.7
-                }
-                if json_mode:
-                    payload["response_format"] = {"type": "json_object"}
+        groq_keys = cls._split_keys(settings.GROQ_API_KEY)
+        if groq_keys and not is_groq_cooldown:
+            for key in groq_keys:
+                try:
+                    headers = {
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json"
+                    }
+                    messages = [{"role": "system", "content": system_instruction}]
+                    if conversation_history:
+                        for msg in conversation_history:
+                            messages.append({"role": msg["role"], "content": msg["content"]})
+                    messages.append({"role": "user", "content": user_prompt})
                     
-                resp = requests.post("https://api.groq.com/openai/v1/chat/completions", json=payload, headers=headers, timeout=12)
-                if resp.status_code == 200:
-                    res_text = resp.json()["choices"][0]["message"]["content"]
+                    payload = {
+                        "model": "llama-3.3-70b-versatile",
+                        "messages": messages,
+                        "temperature": 0.7
+                    }
                     if json_mode:
-                        json.loads(res_text)
-                    return res_text
-                else:
-                    logger.warning(f"Groq key failed with HTTP {resp.status_code}: {resp.text}")
-            except Exception as e:
-                logger.warning(f"Groq routing failed with key (prefix: {key[:8] if key else ''}): {e}")
+                        payload["response_format"] = {"type": "json_object"}
+                        
+                    resp = requests.post("https://api.groq.com/openai/v1/chat/completions", json=payload, headers=headers, timeout=15)
+                    if resp.status_code == 200:
+                        res_text = resp.json()["choices"][0]["message"]["content"]
+                        if json_mode:
+                            json.loads(res_text)
+                        return res_text
+                    else:
+                        logger.warning(f"Groq key failed with HTTP {resp.status_code}: {resp.text}")
+                except Exception as e:
+                    logger.warning(f"Groq routing failed with key (prefix: {key[:8] if key else ''}): {e}")
+            
+            logger.warning("Putting Groq on 5-minute cooldown. Trying OpenRouter...")
+            with PROVIDER_COOLDOWNS_LOCK:
+                PROVIDER_COOLDOWNS["groq"] = time.time() + 300
 
         # 3. OpenRouter
-        or_keys = cls._split_keys(settings.OPENROUTER_API_KEY)
-        for key in or_keys:
-            try:
-                headers = {
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json"
-                }
-                messages = [{"role": "system", "content": system_instruction}]
-                if conversation_history:
-                    for msg in conversation_history:
-                        messages.append({"role": msg["role"], "content": msg["content"]})
-                messages.append({"role": "user", "content": user_prompt})
+        is_or_cooldown = False
+        with PROVIDER_COOLDOWNS_LOCK:
+            if PROVIDER_COOLDOWNS.get("openrouter", 0) > now:
+                is_or_cooldown = True
                 
-                payload = {
-                    "model": "google/gemini-2.5-flash",
-                    "messages": messages,
-                    "temperature": 0.7
-                }
-                if json_mode:
-                    payload["response_format"] = {"type": "json_object"}
+        or_keys = cls._split_keys(settings.OPENROUTER_API_KEY)
+        if or_keys and not is_or_cooldown:
+            for key in or_keys:
+                try:
+                    headers = {
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json"
+                    }
+                    messages = [{"role": "system", "content": system_instruction}]
+                    if conversation_history:
+                        for msg in conversation_history:
+                            messages.append({"role": msg["role"], "content": msg["content"]})
+                    messages.append({"role": "user", "content": user_prompt})
                     
-                resp = requests.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers, timeout=12)
-                if resp.status_code == 200:
-                    res_text = resp.json()["choices"][0]["message"]["content"]
+                    payload = {
+                        "model": "google/gemini-2.5-flash",
+                        "messages": messages,
+                        "temperature": 0.7
+                    }
                     if json_mode:
-                        json.loads(res_text)
-                    return res_text
-                else:
-                    logger.warning(f"OpenRouter key failed with HTTP {resp.status_code}: {resp.text}")
-            except Exception as e:
-                logger.warning(f"OpenRouter routing failed with key (prefix: {key[:8] if key else ''}): {e}")
+                        payload["response_format"] = {"type": "json_object"}
+                        
+                    resp = requests.post("https://openrouter.ai/api/v1/chat/completions", json=payload, headers=headers, timeout=15)
+                    if resp.status_code == 200:
+                        res_text = resp.json()["choices"][0]["message"]["content"]
+                        if json_mode:
+                            json.loads(res_text)
+                        return res_text
+                    else:
+                        logger.warning(f"OpenRouter key failed with HTTP {resp.status_code}: {resp.text}")
+                except Exception as e:
+                    logger.warning(f"OpenRouter routing failed: {e}")
+            
+            logger.warning("Putting OpenRouter on 5-minute cooldown. Trying other fallbacks...")
+            with PROVIDER_COOLDOWNS_LOCK:
+                PROVIDER_COOLDOWNS["openrouter"] = time.time() + 300
 
         # 4. Mistral
         mistral_keys = cls._split_keys(settings.MISTRAL_API_KEY)
@@ -243,7 +284,7 @@ class AIService:
                 if json_mode:
                     payload["response_format"] = {"type": "json_object"}
                     
-                resp = requests.post("https://api.mistral.ai/v1/chat/completions", json=payload, headers=headers, timeout=12)
+                resp = requests.post("https://api.mistral.ai/v1/chat/completions", json=payload, headers=headers, timeout=15)
                 if resp.status_code == 200:
                     res_text = resp.json()["choices"][0]["message"]["content"]
                     if json_mode:
@@ -276,7 +317,7 @@ class AIService:
                 if json_mode:
                     payload["response_format"] = {"type": "json_object"}
                     
-                resp = requests.post("https://api.deepseek.com/chat/completions", json=payload, headers=headers, timeout=12)
+                resp = requests.post("https://api.deepseek.com/chat/completions", json=payload, headers=headers, timeout=15)
                 if resp.status_code == 200:
                     res_text = resp.json()["choices"][0]["message"]["content"]
                     if json_mode:
@@ -308,7 +349,7 @@ class AIService:
                     "chat_history": chat_history,
                     "temperature": 0.7
                 }
-                resp = requests.post("https://api.cohere.ai/v1/chat", json=payload, headers=headers, timeout=12)
+                resp = requests.post("https://api.cohere.ai/v1/chat", json=payload, headers=headers, timeout=15)
                 if resp.status_code == 200:
                     res_text = resp.json()["text"]
                     if json_mode:
@@ -339,7 +380,7 @@ class AIService:
                 }
                 if json_mode:
                     payload["response_format"] = {"type": "json_object"}
-                resp = requests.post("https://api.openai.com/v1/chat/completions", json=payload, headers=headers, timeout=10)
+                resp = requests.post("https://api.openai.com/v1/chat/completions", json=payload, headers=headers, timeout=15)
                 if resp.status_code == 200:
                     return resp.json()["choices"][0]["message"]["content"]
             except Exception as e:
@@ -418,7 +459,9 @@ class AIService:
             "Provide output strictly as JSON with fields: 'summary', 'business_model', 'strengths', "
             "'weaknesses', 'technical_trend', 'support_levels', 'resistance_levels', 'news_summary', "
             "'risk_analysis', 'industry_comparison', 'bullish_factors', 'bearish_factors', 'confidence_score' (1-100), "
-            "'educational_concept' (explain one indicator used in this analysis)."
+            "'educational_concept' (explain one indicator used in this analysis), "
+            "'best_entry_time' (detailed advice on the best time, price levels, or signals to buy/enter), "
+            "'avoid_entry_conditions' (detailed warning signals, indicators, or price levels when to AVOID buying/entering)."
         )
 
         system_instruction = "You are a professional Indian stock analyst. Output strictly valid JSON and nothing else."
@@ -454,30 +497,47 @@ class AIService:
 
         # Retrieve real-time metrics for holdings to enrich prompt context
         holdings_enriched = []
-        for h in holdings:
-            try:
-                profile = MarketDataService.get_stock_profile(h["symbol"])
-                curr_price = profile["price"]
-                cost_basis = h["quantity"] * h["buy_price"]
-                current_value = h["quantity"] * curr_price
-                gain_loss = current_value - cost_basis
-                
-                holdings_enriched.append({
-                    "symbol": h["symbol"],
-                    "name": profile["name"],
-                    "quantity": h["quantity"],
-                    "buy_price": h["buy_price"],
-                    "current_price": curr_price,
-                    "cost_basis": round(cost_basis, 2),
-                    "current_value": round(current_value, 2),
-                    "gain_loss": round(gain_loss, 2),
-                    "gain_loss_percent": round((gain_loss / cost_basis * 100) if cost_basis else 0.0, 2),
-                    "sector": profile["sector"],
-                    "industry": profile["industry"]
-                })
-            except Exception as e:
-                logger.error(f"Error enriching portfolio analysis holding {h['symbol']}: {e}")
-                holdings_enriched.append(h)
+        if holdings:
+            symbols = list(set(h["symbol"] for h in holdings))
+            prices_list = MarketDataService.get_live_prices(symbols)
+            prices_map = {item["symbol"].upper(): item for item in prices_list}
+            
+            for h in holdings:
+                try:
+                    sym_upper = h["symbol"].upper()
+                    if sym_upper in prices_map:
+                        profile = prices_map[sym_upper]
+                        curr_price = profile["price"]
+                        name = profile.get("name", h["symbol"])
+                        sector = profile.get("sector", "Diversified")
+                        industry = profile.get("industry", "Indian Equities")
+                    else:
+                        profile = MarketDataService.get_stock_profile(h["symbol"])
+                        curr_price = profile["price"]
+                        name = profile["name"]
+                        sector = profile["sector"]
+                        industry = profile["industry"]
+                        
+                    cost_basis = h["quantity"] * h["buy_price"]
+                    current_value = h["quantity"] * curr_price
+                    gain_loss = current_value - cost_basis
+                    
+                    holdings_enriched.append({
+                        "symbol": h["symbol"],
+                        "name": name,
+                        "quantity": h["quantity"],
+                        "buy_price": h["buy_price"],
+                        "current_price": curr_price,
+                        "cost_basis": round(cost_basis, 2),
+                        "current_value": round(current_value, 2),
+                        "gain_loss": round(gain_loss, 2),
+                        "gain_loss_percent": round((gain_loss / cost_basis * 100) if cost_basis else 0.0, 2),
+                        "sector": sector,
+                        "industry": industry
+                    })
+                except Exception as e:
+                    logger.error(f"Error enriching portfolio analysis holding {h['symbol']}: {e}")
+                    holdings_enriched.append(h)
 
         prompt = (
             f"Analyze this Indian equity portfolio with real-time stats: {json.dumps(holdings_enriched)}. "
@@ -502,4 +562,27 @@ class AIService:
             cleaned_text = re.sub(r"\n```$", "", cleaned_text)
             cleaned_text = cleaned_text.strip()
             
-        return json.loads(cleaned_text)
+        try:
+            return json.loads(cleaned_text)
+        except Exception as e:
+            logger.error(f"Error decoding AI portfolio analysis JSON: {e}. Raw: {res_text}")
+            total_value = sum(h.get("current_value", 0.0) for h in holdings_enriched if isinstance(h, dict))
+            unique_sectors = set(h.get("sector", "Diversified") for h in holdings_enriched if isinstance(h, dict))
+            hhi = sum((h.get("current_value", 0.0) / total_value)**2 for h in holdings_enriched if isinstance(h, dict)) if total_value else 1.0
+            div_score = round(100.0 * (1.0 - hhi), 0) if holdings_enriched else 0
+            return {
+                "diversification_score": int(div_score),
+                "risk_level": "Medium" if div_score >= 50 else "High",
+                "sector_exposure_summary": f"Your portfolio is concentrated across {len(unique_sectors)} sector(s).",
+                "strengths": [
+                    "Individual equity selections represent established Indian enterprises."
+                ],
+                "weaknesses": [
+                    "Automatic AI JSON parsing encountered an issue. Falling back to rule-based summary."
+                ],
+                "suggestions": [
+                    "Check target allocations using the Interactive Rebalancing Calculator.",
+                    "Ensure your portfolio is spread across 4 or more distinct sectors to mitigate industry-specific risks."
+                ],
+                "rebalancing_tips": "Review your holdings to align with your personal risk tolerance."
+            }

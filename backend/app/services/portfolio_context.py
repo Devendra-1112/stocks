@@ -33,14 +33,30 @@ class PortfolioContextService:
         
         enriched_holdings = []
         sectors = {}
+        
+        symbols = list(set(h.symbol.upper().strip() for h in holdings))
+        prices_list = MarketDataService.get_live_prices(symbols)
+        prices_map = {item["symbol"].upper(): item for item in prices_list}
 
         for h in holdings:
             try:
                 symbol = h.symbol.upper().strip()
-                profile = MarketDataService.get_stock_profile(symbol)
-                curr_price = profile.get("price", 0.0)
-                daily_change = profile.get("change", 0.0)
-                daily_pct = profile.get("pct", 0.0)
+                if symbol in prices_map:
+                    profile = prices_map[symbol]
+                    curr_price = profile.get("price", 0.0)
+                    daily_change = profile.get("change", 0.0)
+                    daily_pct = profile.get("pct", 0.0)
+                    name = profile.get("name", symbol)
+                    sector = profile.get("sector", "Diversified")
+                    industry = profile.get("industry", "Indian Equities")
+                else:
+                    profile = MarketDataService.get_stock_profile(symbol)
+                    curr_price = profile.get("price", 0.0)
+                    daily_change = profile.get("change", 0.0)
+                    daily_pct = profile.get("pct", 0.0)
+                    name = profile.get("name", symbol)
+                    sector = profile.get("sector", "Diversified")
+                    industry = profile.get("industry", "Indian Equities")
                 
                 qty = float(h.quantity)
                 buy_price = float(h.buy_price)
@@ -51,9 +67,6 @@ class PortfolioContextService:
                 overall_pnl_pct = (overall_pnl / cost_basis * 100) if cost_basis else 0.0
                 
                 today_pnl = qty * daily_change
-                
-                sector = profile.get("sector", "Diversified")
-                industry = profile.get("industry", "Indian Equities")
 
                 total_investment += cost_basis
                 current_value += curr_val
@@ -61,7 +74,7 @@ class PortfolioContextService:
 
                 enriched_holding = {
                     "symbol": symbol,
-                    "name": profile.get("name", symbol),
+                    "name": name,
                     "quantity": qty,
                     "buy_price": buy_price,
                     "current_price": curr_price,
